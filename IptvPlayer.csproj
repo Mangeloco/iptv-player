@@ -6,6 +6,17 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <AssemblyName>IptvPlayer</AssemblyName>
+    <RootNamespace>IptvPlayer</RootNamespace>
+    <Version>2.1.0</Version>
+    <Product>IPTV Player</Product>
+    <Company>Mangeloco</Company>
+    <Authors>Mangeloco</Authors>
+    <Description>Lightweight Windows IPTV player for Xtream Codes lines</Description>
+    <Copyright>© 2026 Mangeloco</Copyright>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>none</DebugType>
   </PropertyGroup>
 
   <ItemGroup>

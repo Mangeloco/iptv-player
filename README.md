@@ -2,10 +2,21 @@
 
 A lightweight, fast Windows IPTV player built for a dedicated Xtream Codes line (MegaOTT or any compatible panel).
 
-## Run it
+## Install (Windows 10/11, x64)
 
-- Double-click **`IPTV Player`** on the desktop (Public Desktop shortcut), or
-- Run directly: `C:\Users\Loco\.openclaw\workspace\iptv-player\publish\IptvPlayer.exe`
+1. Open the **[Releases](https://github.com/Mangeloco/iptv-player/releases)** page (sign in to GitHub - the repo is private).
+2. Download **`IptvPlayer-Setup-X.Y.Z.exe`** and run it. The installer checks for the .NET 8 Desktop Runtime and downloads it (~56 MB) only if the PC doesn't have it.
+3. Launch **IPTV Player** from the Start menu or desktop.
+
+Prefer no installer? Grab `IptvPlayer-X.Y.Z-portable-win-x64.zip`, unzip anywhere, run `IptvPlayer.exe` (needs the .NET 8 Desktop Runtime: <https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe>). `SHA256SUMS.txt` lists the hashes of both.
+
+Windows SmartScreen may warn on first run because the installer isn't code-signed: **More info -> Run anyway**.
+
+Upgrading: just run the newer Setup; it replaces the files in place and keeps your saved lines/settings (`%AppData%\IptvPlayer`).
+
+## Run from source
+
+- `dotnet run` in the repo, or `publish\IptvPlayer.exe` after a publish (below)
 
 On first run, enter:
 - **Server URL** - e.g. `http://line.megaott.net:8080` (host:port your provider gave you, no path)
@@ -41,11 +52,18 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 ## Rebuild after code changes
 
 ```powershell
-cd C:\Users\Loco\.openclaw\workspace\iptv-player
 dotnet publish -c Release -r win-x64 --self-contained false -o publish
 ```
 
-Requires .NET 8 SDK (installed at `%LOCALAPPDATA%\Microsoft\dotnet` on this machine).
+Requires .NET 8 SDK. Local installer build (needs Inno Setup 6): `ISCC.exe /DAppVersion=X.Y.Z installer\IptvPlayer.iss` -> `installer\Output\`.
+
+## Releasing
+
+```powershell
+powershell -File scripts\release.ps1 -Version 2.2.0 -Message "what changed"
+```
+
+Bumps `<Version>`, commits, tags `v2.2.0`, pushes. The **Release** workflow (`.github/workflows/release.yml`, windows-latest runner) publishes the app, builds the Inno Setup installer and a portable zip, smoke-tests the installer (silent install -> launch -> uninstall), and attaches everything plus `SHA256SUMS.txt` to a GitHub Release with auto-generated notes. Manual runs (`workflow_dispatch`) upload the same files as a build artifact instead.
 
 ## Known limitations / not yet built
 

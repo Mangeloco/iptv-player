@@ -23,3 +23,7 @@ settings.json
 # archives of the publish folder
 *.zip
 
+
+# installer build output
+installer/Output/
+
