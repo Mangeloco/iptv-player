@@ -1,0 +1,855 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using IptvPlayer.Models;
+using IptvPlayer.Services;
+using LibVLCSharp.Shared;
+using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
+using Brush = System.Windows.Media.Brush;
+
+namespace IptvPlayer
+{
+    public partial class MainWindow : Window
+    {
+        // ---- core ----
+        private XtreamClient? _client;
+        private readonly EpgService _epg = new();
+        private LibVLC? _libVlc;
+        private MediaPlayer? _mediaPlayer;
+        private Media? _currentMedia;
+        private string? _currentUrl;
+        private AppSettings _settings = SettingsStore.Load();
+
+        // ---- browse state ----
+        private ItemKind _currentTab = ItemKind.Live;
+        private List<Category> _categories = new();
+        private List<BrowseItem> _allItems = new();
+        private readonly ObservableCollection<BrowseItem> _displayed = new();
+        private BrowseItem? _nowPlayingItem;
+        private bool _restorePending;
+
+        // ---- timers ----
+        private readonly DispatcherTimer _epgTickTimer = new() { Interval = TimeSpan.FromSeconds(20) };
+        private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+        private readonly DispatcherTimer _osdTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+        private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+        private readonly DispatcherTimer _reconnectTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+
+        // ---- stats ----
+        private long _lastReadBytes;
+        private long _channelBytes;
+        private long _sessionBytes;
+        private long _lastNicBytes;
+        private int _lastLostPictures;
+        private int _lostRecently;
+        private readonly Stopwatch _playClock = new();
+        private readonly Stopwatch _tickClock = new();
+        private float _bufferCache = 100;
+        private DateTime _lastBufferEventUtc = DateTime.MinValue;
+        private volatile string _pingText = "—";
+        private CancellationTokenSource? _pingCts;
+        private bool _streamErrored;
+        private int _reconnectAttempts;
+
+        // ---- fullscreen ----
+        private bool _isFullscreen;
+        private WindowState _prevState;
+        private GridLength[] _savedCols = Array.Empty<GridLength>();
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            ChannelList.ItemsSource = _displayed;
+
+            _epgTickTimer.Tick += (_, _) => RefreshDisplayedEpgLabels();
+            _statsTimer.Tick += (_, _) => StatsTick();
+            _osdTimer.Tick += (_, _) => { _osdTimer.Stop(); FadeOutOsd(); };
+            _cursorTimer.Tick += (_, _) => { _cursorTimer.Stop(); if (_isFullscreen) Mouse.OverrideCursor = Cursors.None; };
+            _reconnectTimer.Tick += (_, _) => { _reconnectTimer.Stop(); if (_currentUrl != null && _nowPlayingItem != null) PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true); };
+
+            VolumeSlider.Value = Math.Clamp(_settings.Volume, 0, 100);
+            if (_settings.InfoPanelVisible) InfoPanel.Visibility = Visibility.Visible;
+
+            LoadSavedLinesIntoUi();
+            PreviewKeyDown += MainWindow_PreviewKeyDown;
+            SourceInitialized += (_, _) => WindowHelper.ApplyDarkTitleBar(this);
+            Closing += (_, _) =>
+            {
+                SaveSettings();
+                _pingCts?.Cancel();
+                _statsTimer.Stop();
+                try { _mediaPlayer?.Stop(); } catch { }
+                _currentMedia?.Dispose();
+                _mediaPlayer?.Dispose();
+                _libVlc?.Dispose();
+            };
+        }
+
+        // ===================== LOGIN =====================
+
+        private void LoadSavedLinesIntoUi()
+        {
+            var profiles = ProfileStore.Load();
+            SavedLinesList.ItemsSource = profiles;
+            SavedLinesPanel.Visibility = profiles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (profiles.Count > 0)
+            {
+                var last = profiles.FirstOrDefault(p => ProfileKey(p) == _settings.LastProfileKey) ?? profiles[0];
+                SavedLinesList.SelectedItem = last;
+            }
+        }
+
+        private static string ProfileKey(SavedProfile p) => $"{p.Username}@{p.ServerUrl}";
+
+        private void SavedLinesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (SavedLinesList.SelectedItem is SavedProfile p)
+            {
+                ServerUrlBox.Text = p.ServerUrl;
+                UsernameBox.Text = p.Username;
+                PasswordBox.Password = ProfileStore.Decrypt(p.PasswordEncrypted);
+            }
+        }
+
+        private void RemoveLine_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is SavedProfile p)
+            {
+                ProfileStore.Remove(p);
+                LoadSavedLinesIntoUi();
+            }
+        }
+
+        private void PasswordBox_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter) Connect_Click(sender, e);
+        }
+
+        private async void Connect_Click(object sender, RoutedEventArgs e)
+        {
+            var server = ServerUrlBox.Text.Trim();
+            var user = UsernameBox.Text.Trim();
+            string pass = this.PasswordBox.Password;
+
+            if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(pass))
+            {
+                LoginStatus.Text = "Please fill in server URL, username and password.";
+                return;
+            }
+
+            ConnectBtn.IsEnabled = false;
+            LoginStatus.Foreground = (Brush)FindResource("TextMuted");
+            LoginStatus.Text = "Connecting...";
+
+            var client = new XtreamClient(server, user, pass);
+            try
+            {
+                var (_, info) = await client.AuthenticateAsync();
+                _client = client;
+
+                var profile = new SavedProfile { Name = $"{user}@{server}", ServerUrl = server, Username = user, PasswordEncrypted = ProfileStore.Encrypt(pass) };
+                if (RememberCheck.IsChecked == true) ProfileStore.Upsert(profile);
+                var sameProfile = _settings.LastProfileKey == ProfileKey(profile);
+                _settings.LastProfileKey = ProfileKey(profile);
+                _restorePending = sameProfile && !string.IsNullOrEmpty(_settings.LastStreamId);
+
+                LoginRoot.Visibility = Visibility.Collapsed;
+                BrowseRoot.Visibility = Visibility.Visible;
+                StatusText.Text = $"{new Uri(client.BaseUrl).Host} · {info}";
+
+                InitVlc();
+                StartPingLoop();
+                _epgTickTimer.Start();
+                _statsTimer.Start();
+                _ = LoadEpgGuideAsync();
+
+                // restore last tab (triggers category load via Checked) or load live
+                var tabBtn = _settings.LastTab switch { "Vod" => TabMovies, "Series" => TabSeries, _ => TabLive };
+                if (tabBtn.IsChecked == true) await LoadCategoriesForCurrentTabAsync();
+                else tabBtn.IsChecked = true;
+            }
+            catch (XtreamAuthException ex)
+            {
+                LoginStatus.Foreground = (Brush)FindResource("Danger");
+                LoginStatus.Text = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                LoginStatus.Foreground = (Brush)FindResource("Danger");
+                LoginStatus.Text = "Unexpected error: " + ex.Message;
+            }
+            finally
+            {
+                ConnectBtn.IsEnabled = true;
+            }
+        }
+
+        private void Disconnect_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isFullscreen) ToggleFullscreen();
+            SaveSettings();
+            StopPlayback();
+            _epgTickTimer.Stop();
+            _statsTimer.Stop();
+            _pingCts?.Cancel();
+            _client = null;
+            _categories.Clear();
+            _allItems.Clear();
+            _displayed.Clear();
+            CategoryList.ItemsSource = null;
+            BrowseRoot.Visibility = Visibility.Collapsed;
+            LoginRoot.Visibility = Visibility.Visible;
+            LoginStatus.Text = "";
+            LoadSavedLinesIntoUi();
+        }
+
+        private void SaveSettings()
+        {
+            _settings.Volume = VolumeSlider.Value;
+            _settings.InfoPanelVisible = InfoPanel.Visibility == Visibility.Visible;
+            _settings.LastTab = _currentTab.ToString();
+            if (CategoryList.SelectedItem is Category c) _settings.LastCategoryId = c.CategoryId;
+            if (_nowPlayingItem is { Kind: ItemKind.Live } np) _settings.LastStreamId = np.StreamId;
+            SettingsStore.Save(_settings);
+        }
+
+        // ===================== TABS / CATEGORIES =====================
+
+        private async void Tab_Checked(object sender, RoutedEventArgs e)
+        {
+            if (_client == null) return;
+            _currentTab = sender == TabLive ? ItemKind.Live : sender == TabMovies ? ItemKind.Vod : ItemKind.Series;
+            await LoadCategoriesForCurrentTabAsync();
+        }
+
+        private async Task LoadCategoriesForCurrentTabAsync()
+        {
+            if (_client == null) return;
+            StatusText.Text = "Loading categories...";
+            _categories = _currentTab switch
+            {
+                ItemKind.Live => await _client.GetLiveCategoriesAsync(),
+                ItemKind.Vod => await _client.GetVodCategoriesAsync(),
+                _ => await _client.GetSeriesCategoriesAsync()
+            };
+            CategoryList.ItemsSource = _categories;
+            _allItems.Clear();
+            _displayed.Clear();
+            ListHint.Text = "";
+
+            if (_categories.Count == 0) { StatusText.Text = "No categories returned"; return; }
+
+            var restore = _restorePending && _currentTab == ItemKind.Live
+                ? _categories.FirstOrDefault(c => c.CategoryId == _settings.LastCategoryId)
+                : null;
+            CategoryList.SelectedItem = restore ?? _categories[0];
+            if (restore != null) CategoryList.ScrollIntoView(restore);
+            StatusText.Text = $"{_categories.Count} categories";
+        }
+
+        private async void CategoryList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_client == null || CategoryList.SelectedItem is not Category cat) return;
+            ListHint.Text = "Loading...";
+            var tabAtRequest = _currentTab;
+
+            List<BrowseItem> items = tabAtRequest switch
+            {
+                ItemKind.Live => (await _client.GetLiveStreamsAsync(cat.CategoryId))
+                    .Select(c => new BrowseItem { Kind = ItemKind.Live, Name = c.Name, StreamId = c.StreamId, EpgChannelId = c.EpgChannelId, CategoryId = c.CategoryId, Icon = c.StreamIcon, Extension = "ts" })
+                    .ToList(),
+                ItemKind.Vod => (await _client.GetVodStreamsAsync(cat.CategoryId))
+                    .Select(v => new BrowseItem { Kind = ItemKind.Vod, Name = v.Name, StreamId = v.StreamId, CategoryId = v.CategoryId, Icon = v.StreamIcon, Extension = string.IsNullOrWhiteSpace(v.ContainerExtension) ? "mp4" : v.ContainerExtension, NowTitle = string.IsNullOrWhiteSpace(v.Rating) || v.Rating == "0" ? "" : $"\u2605 {v.Rating}" })
+                    .ToList(),
+                _ => (await _client.GetSeriesAsync(cat.CategoryId))
+                    .Select(s => new BrowseItem { Kind = ItemKind.Series, Name = s.Name, SeriesId = s.SeriesId, CategoryId = s.CategoryId, Icon = s.Cover, NowTitle = s.Genre ?? "" })
+                    .ToList()
+            };
+
+            // user may have switched category/tab while we awaited
+            if (CategoryList.SelectedItem != cat || _currentTab != tabAtRequest) return;
+
+            _allItems = items;
+            ApplyFilter();
+            if (tabAtRequest == ItemKind.Live) RefreshDisplayedEpgLabels();
+            ListHint.Text = $"{_allItems.Count} {(tabAtRequest == ItemKind.Live ? "channels" : tabAtRequest == ItemKind.Vod ? "movies" : "series")}";
+
+            if (_restorePending && tabAtRequest == ItemKind.Live)
+            {
+                _restorePending = false;
+                var last = _allItems.FirstOrDefault(i => i.StreamId == _settings.LastStreamId);
+                if (last != null && _client != null)
+                {
+                    ChannelList.SelectedItem = last;
+                    ChannelList.ScrollIntoView(last);
+                    PlayUrl(_client.LiveStreamUrl(last.StreamId, last.Extension), last);
+                }
+            }
+        }
+
+        // ===================== SEARCH =====================
+
+        private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
+
+        private void ApplyFilter()
+        {
+            var q = SearchBox.Text?.Trim() ?? "";
+            _displayed.Clear();
+            IEnumerable<BrowseItem> src = _allItems;
+            if (!string.IsNullOrEmpty(q))
+                src = src.Where(i => i.Name.Contains(q, StringComparison.OrdinalIgnoreCase));
+            foreach (var item in src) _displayed.Add(item);
+            if (_currentTab == ItemKind.Live) RefreshDisplayedEpgLabels();
+        }
+
+        // ===================== EPG =====================
+
+        private async Task LoadEpgGuideAsync()
+        {
+            if (_client == null) return;
+            var prev = StatusText.Text;
+            try
+            {
+                StatusText.Text = prev + " · loading guide...";
+                await _epg.LoadAsync(_client.Http, _client.XmltvUrl());
+                RefreshDisplayedEpgLabels();
+                StatusText.Text = $"{prev} · guide: {_epg.ChannelEpg.Count} channels";
+            }
+            catch
+            {
+                StatusText.Text = prev + " · no program guide on this line";
+            }
+        }
+
+        private async void RefreshEpg_Click(object sender, RoutedEventArgs e) => await LoadEpgGuideAsync();
+
+        private void RefreshDisplayedEpgLabels()
+        {
+            if (!_epg.IsLoaded) return;
+            foreach (var item in _displayed)
+            {
+                if (item.Kind != ItemKind.Live) continue;
+                if (string.IsNullOrEmpty(item.EpgChannelId)) { item.NowTitle = ""; item.NowTimeRange = ""; item.NextTitle = ""; continue; }
+                var (now, next) = _epg.GetNowNext(item.EpgChannelId);
+                if (now != null)
+                {
+                    item.NowTitle = now.Title;
+                    item.NowTimeRange = $"{now.StartUtc.ToLocalTime():HH:mm}–{now.StopUtc.ToLocalTime():HH:mm}";
+                    item.NowProgress = Progress(now);
+                }
+                else
+                {
+                    item.NowTitle = "";
+                    item.NowProgress = 0;
+                    item.NowTimeRange = "";
+                }
+                item.NextTitle = next != null ? $"Next: {next.Title} · {next.StartUtc.ToLocalTime():HH:mm}" : "";
+            }
+            if (_nowPlayingItem is { Kind: ItemKind.Live }) UpdateNowPlayingBar(_nowPlayingItem);
+        }
+
+        private static double Progress(Programme p)
+        {
+            var total = (p.StopUtc - p.StartUtc).TotalSeconds;
+            var elapsed = (DateTime.UtcNow - p.StartUtc).TotalSeconds;
+            return total > 0 ? Math.Clamp(elapsed / total * 100.0, 0, 100) : 0;
+        }
+
+        private void UpdateNowPlayingBar(BrowseItem item)
+        {
+            NowPlayingChannel.Text = item.Name;
+            if (item.Kind == ItemKind.Live && !string.IsNullOrEmpty(item.EpgChannelId) && _epg.IsLoaded)
+            {
+                var (now, next) = _epg.GetNowNext(item.EpgChannelId);
+                NowPlayingProgram.Text = now != null
+                    ? $"{now.Title}  ·  {now.StartUtc.ToLocalTime():HH:mm}–{now.StopUtc.ToLocalTime():HH:mm}" + (next != null ? $"     Next: {next.Title}" : "")
+                    : "No guide data for this channel";
+            }
+            else
+            {
+                NowPlayingProgram.Text = string.IsNullOrEmpty(item.NowTitle) ? (item.Kind == ItemKind.Live ? "Live" : item.Kind.ToString()) : item.NowTitle;
+            }
+        }
+
+        // ===================== LIST INTERACTION =====================
+
+        private async void ChannelList_MouseDoubleClick(object sender, MouseButtonEventArgs e) => await PlaySelectedAsync();
+
+        private async void ChannelList_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter) { e.Handled = true; await PlaySelectedAsync(); }
+        }
+
+        private async Task PlaySelectedAsync()
+        {
+            if (ChannelList.SelectedItem is not BrowseItem item || _client == null) return;
+            switch (item.Kind)
+            {
+                case ItemKind.Live: PlayUrl(_client.LiveStreamUrl(item.StreamId, item.Extension), item); break;
+                case ItemKind.Vod: PlayUrl(_client.VodStreamUrl(item.StreamId, item.Extension), item); break;
+                case ItemKind.Series: await OpenSeriesPickerAsync(item); break;
+            }
+        }
+
+        private async Task OpenSeriesPickerAsync(BrowseItem series)
+        {
+            if (_client == null) return;
+            ListHint.Text = $"Loading episodes...";
+            var info = await _client.GetSeriesInfoAsync(series.SeriesId);
+            ListHint.Text = $"{_allItems.Count} series";
+            if (info?.Episodes == null || info.Episodes.Count == 0)
+            {
+                StatusText.Text = "No episode data returned for this series.";
+                return;
+            }
+            var picker = new Views.SeriesEpisodesWindow(series.Name, info.Episodes) { Owner = this };
+            if (picker.ShowDialog() == true && picker.SelectedEpisode != null)
+            {
+                var ep = picker.SelectedEpisode;
+                var url = _client.SeriesStreamUrl(ep.Id, string.IsNullOrWhiteSpace(ep.ContainerExtension) ? "mp4" : ep.ContainerExtension);
+                PlayUrl(url, new BrowseItem { Kind = ItemKind.Series, Name = $"{series.Name} — {ep.Title}", Icon = series.Icon });
+            }
+        }
+
+        private void ZapChannel(int delta)
+        {
+            if (_client == null || _displayed.Count == 0 || _currentTab != ItemKind.Live) return;
+            var idx = _nowPlayingItem != null ? _displayed.IndexOf(_nowPlayingItem) : -1;
+            idx = idx < 0 ? 0 : (idx + delta + _displayed.Count) % _displayed.Count;
+            var item = _displayed[idx];
+            ChannelList.SelectedItem = item;
+            ChannelList.ScrollIntoView(item);
+            PlayUrl(_client.LiveStreamUrl(item.StreamId, item.Extension), item);
+        }
+
+        // ===================== PLAYBACK =====================
+
+        private void InitVlc()
+        {
+            if (_libVlc != null) return;
+            Core.Initialize();
+            _libVlc = new LibVLC("--no-video-title-show", "--quiet");
+            _mediaPlayer = new MediaPlayer(_libVlc) { EnableHardwareDecoding = true, Volume = (int)VolumeSlider.Value };
+            VideoViewHost.MediaPlayer = _mediaPlayer;
+
+            _mediaPlayer.Buffering += (_, e) => Dispatcher.BeginInvoke(() =>
+            {
+                _bufferCache = e.Cache;
+                _lastBufferEventUtc = DateTime.UtcNow;
+                BufferBadge.Visibility = e.Cache < 100 ? Visibility.Visible : Visibility.Collapsed;
+                BufferText.Text = $"Buffering {e.Cache:0}%";
+            });
+            _mediaPlayer.Playing += (_, _) => Dispatcher.BeginInvoke(() =>
+            {
+                _streamErrored = false;
+                _reconnectAttempts = 0;
+                BufferBadge.Visibility = Visibility.Collapsed;
+                IdlePlaceholder.Visibility = Visibility.Collapsed;
+                HealthBadge.Visibility = Visibility.Visible;
+            });
+            _mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(OnStreamDropped);
+            _mediaPlayer.EndReached += (_, _) => Dispatcher.BeginInvoke(OnStreamDropped);
+        }
+
+        private void OnStreamDropped()
+        {
+            if (_nowPlayingItem == null || _currentUrl == null) return;
+            if (_nowPlayingItem.Kind != ItemKind.Live)
+            {
+                SetHealth("Ended", "TextMuted");
+                return;
+            }
+            _streamErrored = true;
+            if (_reconnectAttempts >= 6)
+            {
+                SetHealth("Stream down", "Danger");
+                BufferBadge.Visibility = Visibility.Collapsed;
+                return;
+            }
+            _reconnectAttempts++;
+            SetHealth($"Reconnecting ({_reconnectAttempts})", "Warn");
+            _reconnectTimer.Interval = TimeSpan.FromSeconds(Math.Min(2 * _reconnectAttempts, 8));
+            _reconnectTimer.Start();
+        }
+
+        private void PlayUrl(string url, BrowseItem item, bool isRetry = false)
+        {
+            if (_mediaPlayer == null || _libVlc == null) InitVlc();
+
+            if (!isRetry)
+            {
+                _reconnectTimer.Stop();
+                _reconnectAttempts = 0;
+                _channelBytes = 0;
+                _playClock.Restart();
+                _lastLostPictures = 0;
+                _lostRecently = 0;
+            }
+            _lastReadBytes = 0;
+            _streamErrored = false;
+            _nowPlayingItem = item;
+            _currentUrl = url;
+            UpdateNowPlayingBar(item);
+            IdlePlaceholder.Visibility = Visibility.Collapsed;
+            HealthBadge.Visibility = Visibility.Visible;
+            SetHealth("Connecting", "TextMuted");
+
+            var old = _currentMedia;
+            _currentMedia = new Media(_libVlc!, new Uri(url));
+            if (item.Kind == ItemKind.Live)
+            {
+                _currentMedia.AddOption(":http-reconnect");
+                _currentMedia.AddOption(":network-caching=1500");
+            }
+            _mediaPlayer!.Play(_currentMedia);
+            old?.Dispose();
+
+            if (_isFullscreen) ShowOsd(item);
+            _ = Dispatcher.BeginInvoke(SaveSettings, DispatcherPriority.Background);
+        }
+
+        private void StopPlayback()
+        {
+            _reconnectTimer.Stop();
+            try { _mediaPlayer?.Stop(); } catch { }
+            _nowPlayingItem = null;
+            _currentUrl = null;
+            _playClock.Reset();
+            NowPlayingChannel.Text = "Nothing playing";
+            NowPlayingProgram.Text = "Pick a channel and double-click it (or press Enter)";
+            HealthBadge.Visibility = Visibility.Collapsed;
+            BufferBadge.Visibility = Visibility.Collapsed;
+            IdlePlaceholder.Visibility = Visibility.Visible;
+            ResetStatsUi();
+        }
+
+        private void Stop_Click(object sender, RoutedEventArgs e) => StopPlayback();
+
+        // ===================== STATS =====================
+
+        private void StartPingLoop()
+        {
+            _pingCts?.Cancel();
+            _pingCts = new CancellationTokenSource();
+            var ct = _pingCts.Token;
+            if (_client == null) return;
+            var uri = new Uri(_client.BaseUrl);
+            var host = uri.Host; var port = uri.Port;
+
+            _ = Task.Run(async () =>
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var sw = Stopwatch.StartNew();
+                        using var tcp = new TcpClient();
+                        var connect = tcp.ConnectAsync(host, port);
+                        var done = await Task.WhenAny(connect, Task.Delay(3000, ct));
+                        sw.Stop();
+                        _pingText = done == connect && tcp.Connected ? $"{sw.ElapsedMilliseconds} ms" : "timeout";
+                    }
+                    catch { _pingText = "unreachable"; }
+                    try { await Task.Delay(8000, ct); } catch { break; }
+                }
+            }, ct);
+        }
+
+        private static long NicBytesReceived()
+        {
+            long total = 0;
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    try { total += ni.GetIPv4Statistics().BytesReceived; } catch { }
+                }
+            }
+            catch { }
+            return total;
+        }
+
+        private void StatsTick()
+        {
+            ClockText.Text = DateTime.Now.ToString("ddd HH:mm");
+
+            var elapsedSec = _tickClock.IsRunning ? _tickClock.Elapsed.TotalSeconds : 1.0;
+            _tickClock.Restart();
+            if (elapsedSec <= 0) elapsedSec = 1;
+
+            // machine-wide download
+            var nic = NicBytesReceived();
+            if (_lastNicBytes > 0 && nic >= _lastNicBytes)
+                StatNetwork.Text = FormatBitrate((nic - _lastNicBytes) * 8 / elapsedSec);
+            _lastNicBytes = nic;
+
+            StatPing.Text = _pingText;
+
+            if (_mediaPlayer == null || _currentMedia == null || _nowPlayingItem == null)
+            {
+                return;
+            }
+
+            MediaStats st;
+            try { st = _currentMedia.Statistics; } catch { return; }
+
+            // stream bitrate from read-bytes delta (robust across libvlc versions)
+            long read = st.ReadBytes;
+            if (read < _lastReadBytes) _lastReadBytes = 0;
+            var delta = read - _lastReadBytes;
+            _lastReadBytes = read;
+            if (delta > 0) { _channelBytes += delta; _sessionBytes += delta; }
+            StatBitrate.Text = FormatBitrate(delta * 8 / elapsedSec);
+            StatData.Text = FormatBytes(_sessionBytes);
+            StatAvgBitrate.Text = _playClock.Elapsed.TotalSeconds > 2 ? FormatBitrate(_channelBytes * 8 / _playClock.Elapsed.TotalSeconds) : "—";
+            StatElapsed.Text = _playClock.IsRunning ? FormatElapsed(_playClock.Elapsed) : "—";
+
+            // frames
+            var lostDelta = st.LostPictures - _lastLostPictures;
+            _lastLostPictures = st.LostPictures;
+            _lostRecently = lostDelta > 0 ? 10 : Math.Max(0, _lostRecently - 1);
+            StatFrames.Text = $"{st.DisplayedPictures:N0} / {st.LostPictures:N0}";
+            StatDemux.Text = $"{st.DemuxCorrupted:N0} / {st.DemuxDiscontinuity:N0}";
+
+            // resolution + tracks
+            uint w = 0, h = 0;
+            if (_mediaPlayer.Size(0, ref w, ref h) && w > 0 && h > 0)
+                StatResolution.Text = $"{w}×{h}{QualityTag(h)}";
+            else
+                StatResolution.Text = "—";
+
+            try
+            {
+                var tracks = _currentMedia.Tracks;
+                var v = tracks.FirstOrDefault(t => t.TrackType == TrackType.Video);
+                var a = tracks.FirstOrDefault(t => t.TrackType == TrackType.Audio);
+                if (v.TrackType == TrackType.Video)
+                {
+                    var fps = v.Data.Video.FrameRateDen > 0 ? (double)v.Data.Video.FrameRateNum / v.Data.Video.FrameRateDen : 0;
+                    StatVideo.Text = FourCC(v.Codec) + (fps > 0 ? $" · {fps:0.##} fps" : "");
+                    if (w == 0 && v.Data.Video.Width > 0) StatResolution.Text = $"{v.Data.Video.Width}×{v.Data.Video.Height}{QualityTag(v.Data.Video.Height)}";
+                }
+                else StatVideo.Text = "—";
+                StatAudio.Text = a.TrackType == TrackType.Audio
+                    ? $"{FourCC(a.Codec)} · {ChannelsLabel(a.Data.Audio.Channels)} · {a.Data.Audio.Rate / 1000.0:0.#} kHz"
+                    : "—";
+            }
+            catch { }
+
+            // health verdict
+            var state = _mediaPlayer.State;
+            if (_streamErrored) { /* set by OnStreamDropped */ }
+            else if (_bufferCache < 100 && (DateTime.UtcNow - _lastBufferEventUtc).TotalSeconds < 2)
+                SetHealth($"Buffering {_bufferCache:0}%", "Warn");
+            else if (state == VLCState.Playing && _lostRecently > 0)
+                SetHealth("Dropping frames", "Warn");
+            else if (state == VLCState.Playing)
+                SetHealth("Good", "Ok");
+            else if (state == VLCState.Opening || state == VLCState.Buffering)
+                SetHealth("Connecting", "TextMuted");
+            else if (state == VLCState.Paused)
+                SetHealth("Paused", "TextMuted");
+        }
+
+        private void SetHealth(string text, string brushKey)
+        {
+            HealthText.Text = text;
+            StatHealth.Text = text;
+            var brush = (Brush)FindResource(brushKey);
+            HealthDot.Fill = brush;
+            StatHealth.Foreground = brushKey == "TextMuted" ? (Brush)FindResource("Text") : brush;
+        }
+
+        private void ResetStatsUi()
+        {
+            foreach (var tb in new[] { StatResolution, StatVideo, StatAudio, StatBitrate, StatHealth, StatFrames, StatDemux, StatAvgBitrate, StatElapsed })
+                tb.Text = "—";
+            StatHealth.Foreground = (Brush)FindResource("Text");
+        }
+
+        private static string QualityTag(uint h) => h >= 2100 ? "  4K" : h >= 1080 ? "  FHD" : h >= 720 ? "  HD" : h > 0 ? "  SD" : "";
+        private static string ChannelsLabel(uint ch) => ch switch { 1 => "Mono", 2 => "Stereo", 6 => "5.1", 8 => "7.1", _ => $"{ch} ch" };
+
+        private static string FourCC(uint c)
+        {
+            var s = new string(new[] { (char)(c & 0xFF), (char)((c >> 8) & 0xFF), (char)((c >> 16) & 0xFF), (char)((c >> 24) & 0xFF) }).Trim().ToLowerInvariant();
+            return s switch
+            {
+                "h264" or "avc1" => "H.264",
+                "hevc" or "h265" or "hvc1" or "hev1" => "HEVC",
+                "mp4v" or "xvid" or "divx" => "MPEG-4",
+                "mpgv" or "mp2v" => "MPEG-2",
+                "vp09" or "vp90" => "VP9",
+                "av01" => "AV1",
+                "mp4a" or "aac" => "AAC",
+                "a52" or "ac-3" or "ac3" => "AC-3",
+                "eac3" or "ec-3" => "E-AC-3",
+                "mpga" or "mp3" or "mp2" => "MP3",
+                "dts" => "DTS",
+                "opus" => "Opus",
+                _ => s.ToUpperInvariant()
+            };
+        }
+
+        private static string FormatBitrate(double bitsPerSec)
+        {
+            if (bitsPerSec < 0) bitsPerSec = 0;
+            return bitsPerSec >= 1_000_000 ? $"{bitsPerSec / 1_000_000:0.00} Mbps" : $"{bitsPerSec / 1000:0} kbps";
+        }
+
+        private static string FormatBytes(long b) =>
+            b >= 1L << 30 ? $"{b / (double)(1L << 30):0.00} GB" : $"{b / (double)(1L << 20):0.0} MB";
+
+        private static string FormatElapsed(TimeSpan t) => t.TotalHours >= 1 ? $"{(int)t.TotalHours}h {t.Minutes:00}m" : $"{t.Minutes}m {t.Seconds:00}s";
+
+        // ===================== OSD / OVERLAY =====================
+
+        private void ShowOsd(BrowseItem item)
+        {
+            OsdChannel.Text = item.Name;
+            if (item.Kind == ItemKind.Live && !string.IsNullOrEmpty(item.EpgChannelId) && _epg.IsLoaded)
+            {
+                var (now, next) = _epg.GetNowNext(item.EpgChannelId);
+                OsdProgram.Text = now != null ? $"{now.Title}  ·  {now.StartUtc.ToLocalTime():HH:mm}–{now.StopUtc.ToLocalTime():HH:mm}" : "No guide data";
+                OsdProgress.Value = now != null ? Progress(now) : 0;
+                OsdProgress.Visibility = now != null ? Visibility.Visible : Visibility.Collapsed;
+                OsdNext.Text = next != null ? $"Next: {next.Title}" : "";
+            }
+            else
+            {
+                OsdProgram.Text = item.NowTitle;
+                OsdProgress.Visibility = Visibility.Collapsed;
+                OsdNext.Text = "";
+            }
+            Osd.BeginAnimation(OpacityProperty, null);
+            Osd.Opacity = 1;
+            Osd.Visibility = Visibility.Visible;
+            _osdTimer.Stop();
+            _osdTimer.Start();
+        }
+
+        private void FadeOutOsd()
+        {
+            var anim = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(350));
+            anim.Completed += (_, _) => { if (Osd.Opacity < 0.05) Osd.Visibility = Visibility.Collapsed; };
+            Osd.BeginAnimation(OpacityProperty, anim);
+        }
+
+        private void Overlay_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            Overlay.Focus();
+            if (e.ClickCount == 2) ToggleFullscreen();
+        }
+
+        private void Overlay_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_isFullscreen) return;
+            Mouse.OverrideCursor = null;
+            _cursorTimer.Stop();
+            _cursorTimer.Start();
+        }
+
+        private void Overlay_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (HandleGlobalKey(e.Key, allowZap: true)) e.Handled = true;
+        }
+
+        private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (Keyboard.FocusedElement is TextBoxBase or System.Windows.Controls.PasswordBox) return;
+            if (HandleGlobalKey(e.Key, allowZap: _isFullscreen)) e.Handled = true;
+        }
+
+        private bool HandleGlobalKey(Key key, bool allowZap)
+        {
+            switch (key)
+            {
+                case Key.Escape when _isFullscreen: ToggleFullscreen(); return true;
+                case Key.F11: ToggleFullscreen(); return true;
+                case Key.F when BrowseRoot.Visibility == Visibility.Visible: ToggleFullscreen(); return true;
+                case Key.M when BrowseRoot.Visibility == Visibility.Visible: Mute_Click(this, new RoutedEventArgs()); return true;
+                case Key.I when BrowseRoot.Visibility == Visibility.Visible && !_isFullscreen: Info_Click(this, new RoutedEventArgs()); return true;
+                case Key.Up when allowZap: ZapChannel(-1); return true;
+                case Key.Down when allowZap: ZapChannel(+1); return true;
+                case Key.PageUp when allowZap: ZapChannel(-1); return true;
+                case Key.PageDown when allowZap: ZapChannel(+1); return true;
+                default: return false;
+            }
+        }
+
+        // ===================== CONTROLS =====================
+
+        private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_mediaPlayer != null) _mediaPlayer.Volume = (int)e.NewValue;
+            if (VolumeText != null) VolumeText.Text = $"{(int)e.NewValue}%";
+        }
+
+        private void Mute_Click(object sender, RoutedEventArgs e)
+        {
+            if (_mediaPlayer == null) return;
+            _mediaPlayer.Mute = !_mediaPlayer.Mute;
+            MuteBtn.Content = _mediaPlayer.Mute ? "\uE74F" : "\uE767";
+        }
+
+        private void Info_Click(object sender, RoutedEventArgs e)
+        {
+            InfoPanel.Visibility = InfoPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            _settings.InfoPanelVisible = InfoPanel.Visibility == Visibility.Visible;
+        }
+
+        private void Fullscreen_Click(object sender, RoutedEventArgs e) => ToggleFullscreen();
+
+        private void ToggleFullscreen()
+        {
+            if (BrowseRoot.Visibility != Visibility.Visible) return;
+            _isFullscreen = !_isFullscreen;
+            var cols = MainGrid.ColumnDefinitions;
+
+            if (_isFullscreen)
+            {
+                _savedCols = cols.Take(4).Select(c => c.Width).ToArray();
+                for (int i = 0; i < 4; i++) cols[i].Width = new GridLength(0);
+                TopBar.Visibility = Visibility.Collapsed;
+                NowPlayingHeader.Visibility = Visibility.Collapsed;
+                ControlsBar.Visibility = Visibility.Collapsed;
+                InfoPanel.Visibility = Visibility.Collapsed;
+
+                _prevState = WindowState;
+                WindowStyle = WindowStyle.None;
+                ResizeMode = ResizeMode.NoResize;
+                if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
+                WindowState = WindowState.Maximized;
+                FullscreenBtn.Content = "\uE73F";
+                _cursorTimer.Start();
+                if (_nowPlayingItem != null) ShowOsd(_nowPlayingItem);
+                Overlay.Focus();
+            }
+            else
+            {
+                for (int i = 0; i < _savedCols.Length; i++) cols[i].Width = _savedCols[i];
+                TopBar.Visibility = Visibility.Visible;
+                NowPlayingHeader.Visibility = Visibility.Visible;
+                ControlsBar.Visibility = Visibility.Visible;
+                InfoPanel.Visibility = _settings.InfoPanelVisible ? Visibility.Visible : Visibility.Collapsed;
+
+                WindowStyle = WindowStyle.SingleBorderWindow;
+                ResizeMode = ResizeMode.CanResize;
+                WindowState = _prevState == WindowState.Minimized ? WindowState.Normal : _prevState;
+                FullscreenBtn.Content = "\uE740";
+                _cursorTimer.Stop();
+                Mouse.OverrideCursor = null;
+                Osd.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+}

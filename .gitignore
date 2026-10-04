@@ -1,0 +1,25 @@
+# build output
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+
+# deploy state / local-only
+scripts/_deploy.local.json
+*.local.json
+__pycache__/
+
+# generated test media + screenshots
+test/test.ts
+test/*.png
+*.png
+
+# local credentials never live in the repo (app stores them in %AppData%\IptvPlayer)
+profiles.json
+settings.json
+
+# archives of the publish folder
+*.zip
+

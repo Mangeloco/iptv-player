@@ -1,0 +1,34 @@
+<Window x:Class="IptvPlayer.Views.SeriesEpisodesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Select Episode" Height="540" Width="460" Background="{StaticResource Bg}"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" TextOptions.TextFormattingMode="Display">
+    <DockPanel Margin="18">
+        <TextBlock x:Name="TitleText" DockPanel.Dock="Top" Foreground="White" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12" TextTrimming="CharacterEllipsis"/>
+        <TextBlock Text="SEASON" DockPanel.Dock="Top" Foreground="{StaticResource TextMuted}" FontSize="10" FontWeight="SemiBold" Margin="2,0,0,6"/>
+        <ListBox x:Name="SeasonList" DockPanel.Dock="Top" Margin="0,0,0,12" SelectionChanged="SeasonList_SelectionChanged"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled">
+            <ListBox.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <StackPanel Orientation="Horizontal"/>
+                </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <TextBlock Text="{Binding}" Foreground="{StaticResource Text}" Padding="12,7" FontSize="12.5"/>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+        <Button DockPanel.Dock="Bottom" Content="Play episode" Click="Play_Click" Margin="0,12,0,0" Style="{StaticResource PrimaryBtn}" HorizontalAlignment="Stretch"/>
+        <TextBlock Text="EPISODES" DockPanel.Dock="Top" Foreground="{StaticResource TextMuted}" FontSize="10" FontWeight="SemiBold" Margin="2,0,0,6"/>
+        <Border Background="{StaticResource Panel}" CornerRadius="8">
+            <ListBox x:Name="EpisodeList" MouseDoubleClick="EpisodeList_MouseDoubleClick" Margin="0,4">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding Display}" Foreground="{StaticResource Text}" Padding="10,8" FontSize="12.5" TextTrimming="CharacterEllipsis"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+    </DockPanel>
+</Window>
