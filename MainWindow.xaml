@@ -164,8 +164,9 @@
 
                     <!-- Video + overlay -->
                     <vlc:VideoView x:Name="VideoViewHost" Grid.Row="1" Background="Black">
-                        <Grid x:Name="Overlay" Background="Transparent" Focusable="True"
-                              MouseLeftButtonDown="Overlay_MouseLeftButtonDown" MouseMove="Overlay_MouseMove" KeyDown="Overlay_KeyDown">
+                        <!-- #01000000: a fully transparent layered window is click-through; alpha=1 keeps it hit-testable -->
+                        <Grid x:Name="Overlay" Background="#01000000" Focusable="True"
+                              MouseLeftButtonDown="Overlay_MouseLeftButtonDown" MouseMove="Overlay_MouseMove" MouseWheel="Overlay_MouseWheel" KeyDown="Overlay_KeyDown">
                             <!-- Idle placeholder -->
                             <StackPanel x:Name="IdlePlaceholder" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
                                 <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" Foreground="#2E2E36" FontSize="64" HorizontalAlignment="Center"/>
@@ -177,7 +178,35 @@
                                 <TextBlock x:Name="BufferText" Text="Buffering 0%" Foreground="{StaticResource Text}" FontSize="12" FontWeight="SemiBold"/>
                             </Border>
 
-                            <!-- Fullscreen channel OSD -->
+                            <!-- Fullscreen hint toast -->
+                            <Border x:Name="FsHint" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="24" Background="#D914141A" CornerRadius="8" Padding="14,9" Visibility="Collapsed" IsHitTestVisible="False">
+                                <TextBlock Foreground="{StaticResource Text}" FontSize="12.5" Text="Esc or double-click to exit fullscreen   ·   ↑ ↓ change channel   ·   move the mouse for controls"/>
+                            </Border>
+
+                            <!-- Fullscreen control bar (shown on mouse move) -->
+                            <Border x:Name="FsControls" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" Margin="24,0,24,24" Background="#E614141A" CornerRadius="12" Padding="18,12" Visibility="Collapsed" BorderBrush="#2EFFFFFF" BorderThickness="1">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock x:Name="FsChannel" Foreground="White" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="FsProgram" Foreground="{StaticResource Accent}" FontSize="12.5" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="FsStats" Foreground="{StaticResource TextMuted}" FontSize="11" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                                        <Button Content="&#xE70E;" Style="{StaticResource IconBtn}" Click="FsPrev_Click" ToolTip="Previous channel (↑)"/>
+                                        <Button Content="&#xE70D;" Style="{StaticResource IconBtn}" Click="FsNext_Click" ToolTip="Next channel (↓)"/>
+                                        <Button x:Name="FsMuteBtn" Content="&#xE767;" Style="{StaticResource IconBtn}" Click="Mute_Click" Margin="10,0,0,0" ToolTip="Mute (M)"/>
+                                        <Slider x:Name="FsVolumeSlider" Width="120" Minimum="0" Maximum="100" VerticalAlignment="Center" Margin="4,0,14,0" ValueChanged="FsVolumeSlider_ValueChanged"/>
+                                        <Button Content="&#xE73F;" Style="{StaticResource IconBtn}" Click="Fullscreen_Click" ToolTip="Exit fullscreen (Esc)"/>
+                                        <Button Content="Exit fullscreen" Style="{StaticResource FlatBtn}" Click="Fullscreen_Click" Margin="6,0,0,0" Padding="12,7"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <!-- Fullscreen channel OSD (zap feedback while controls are hidden) -->
                             <Border x:Name="Osd" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="28" Background="#D914141A" CornerRadius="10" Padding="18,12" Visibility="Collapsed" IsHitTestVisible="False" MinWidth="320" MaxWidth="640">
                                 <StackPanel>
                                     <TextBlock x:Name="OsdChannel" Foreground="White" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>

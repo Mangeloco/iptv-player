@@ -40,8 +40,16 @@ namespace IptvPlayer
         private readonly DispatcherTimer _epgTickTimer = new() { Interval = TimeSpan.FromSeconds(20) };
         private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromSeconds(1) };
         private readonly DispatcherTimer _osdTimer = new() { Interval = TimeSpan.FromSeconds(4) };
-        private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+        private readonly DispatcherTimer _pointerTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
+        private readonly DispatcherTimer _fsHideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+        private readonly DispatcherTimer _hintTimer = new() { Interval = TimeSpan.FromSeconds(5) };
         private readonly DispatcherTimer _reconnectTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+
+        // ---- input ----
+        private KeyboardHook? _hook;
+        private bool _dialogOpen;
+        private bool _syncingVolume;
+        private Native.POINT _lastCursor;
 
         // ---- stats ----
         private long _lastReadBytes;
@@ -72,18 +80,27 @@ namespace IptvPlayer
             _epgTickTimer.Tick += (_, _) => RefreshDisplayedEpgLabels();
             _statsTimer.Tick += (_, _) => StatsTick();
             _osdTimer.Tick += (_, _) => { _osdTimer.Stop(); FadeOutOsd(); };
-            _cursorTimer.Tick += (_, _) => { _cursorTimer.Stop(); if (_isFullscreen) Mouse.OverrideCursor = Cursors.None; };
+            _pointerTimer.Tick += (_, _) => PointerTick();
+            _fsHideTimer.Tick += (_, _) => HideFsControls();
+            _hintTimer.Tick += (_, _) => { _hintTimer.Stop(); FsHint.Visibility = Visibility.Collapsed; };
             _reconnectTimer.Tick += (_, _) => { _reconnectTimer.Stop(); if (_currentUrl != null && _nowPlayingItem != null) PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true); };
 
             VolumeSlider.Value = Math.Clamp(_settings.Volume, 0, 100);
+            FsVolumeSlider.Value = VolumeSlider.Value;
             if (_settings.InfoPanelVisible) InfoPanel.Visibility = Visibility.Visible;
 
             LoadSavedLinesIntoUi();
             PreviewKeyDown += MainWindow_PreviewKeyDown;
-            SourceInitialized += (_, _) => WindowHelper.ApplyDarkTitleBar(this);
+            SourceInitialized += (_, _) =>
+            {
+                WindowHelper.ApplyDarkTitleBar(this);
+                try { _hook = new KeyboardHook(OnGlobalKey); } catch { _hook = null; }
+            };
             Closing += (_, _) =>
             {
                 SaveSettings();
+                _hook?.Dispose();
+                Mouse.OverrideCursor = null;
                 _pingCts?.Cancel();
                 _statsTimer.Stop();
                 try { _mediaPlayer?.Stop(); } catch { }
@@ -411,7 +428,11 @@ namespace IptvPlayer
                 return;
             }
             var picker = new Views.SeriesEpisodesWindow(series.Name, info.Episodes) { Owner = this };
-            if (picker.ShowDialog() == true && picker.SelectedEpisode != null)
+            _dialogOpen = true;
+            bool ok;
+            try { ok = picker.ShowDialog() == true; }
+            finally { _dialogOpen = false; }
+            if (ok && picker.SelectedEpisode != null)
             {
                 var ep = picker.SelectedEpisode;
                 var url = _client.SeriesStreamUrl(ep.Id, string.IsNullOrWhiteSpace(ep.ContainerExtension) ? "mp4" : ep.ContainerExtension);
@@ -512,7 +533,11 @@ namespace IptvPlayer
             _mediaPlayer!.Play(_currentMedia);
             old?.Dispose();
 
-            if (_isFullscreen) ShowOsd(item);
+            if (_isFullscreen)
+            {
+                if (FsControls.Visibility == Visibility.Visible) UpdateFsTexts(item);
+                else ShowOsd(item);
+            }
             _ = Dispatcher.BeginInvoke(SaveSettings, DispatcherPriority.Background);
         }
 
@@ -658,6 +683,9 @@ namespace IptvPlayer
                 SetHealth("Connecting", "TextMuted");
             else if (state == VLCState.Paused)
                 SetHealth("Paused", "TextMuted");
+
+            if (_isFullscreen && FsControls.Visibility == Visibility.Visible)
+                FsStats.Text = string.Join("   ·   ", new[] { StatResolution.Text, StatVideo.Text, StatBitrate.Text, HealthText.Text }.Where(s => !string.IsNullOrEmpty(s) && s != "—"));
         }
 
         private void SetHealth(string text, string brushKey)
@@ -752,36 +780,108 @@ namespace IptvPlayer
 
         private void Overlay_MouseMove(object sender, MouseEventArgs e)
         {
-            if (!_isFullscreen) return;
-            Mouse.OverrideCursor = null;
-            _cursorTimer.Stop();
-            _cursorTimer.Start();
+            if (_isFullscreen) ShowFsControls();
         }
+
+        private void Overlay_MouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            VolumeSlider.Value = Math.Clamp(VolumeSlider.Value + (e.Delta > 0 ? 5 : -5), 0, 100);
+            if (_isFullscreen) ShowFsControls();
+            e.Handled = true;
+        }
+
+        // Polls the OS cursor position: works regardless of which HWND (video / overlay / main) owns the mouse.
+        private void PointerTick()
+        {
+            if (!_isFullscreen) return;
+            if (!Native.GetCursorPos(out var p)) return;
+            var moved = Math.Abs(p.X - _lastCursor.X) > 2 || Math.Abs(p.Y - _lastCursor.Y) > 2;
+            _lastCursor = p;
+            if (moved) ShowFsControls();
+        }
+
+        private void ShowFsControls()
+        {
+            Mouse.OverrideCursor = null;
+            if (_nowPlayingItem != null) UpdateFsTexts(_nowPlayingItem);
+            else { FsChannel.Text = "Nothing playing"; FsProgram.Text = ""; FsStats.Text = ""; }
+            FsControls.Visibility = Visibility.Visible;
+            _osdTimer.Stop();
+            Osd.BeginAnimation(OpacityProperty, null);
+            Osd.Visibility = Visibility.Collapsed;
+            _fsHideTimer.Stop();
+            _fsHideTimer.Start();
+        }
+
+        private void HideFsControls()
+        {
+            if (!_isFullscreen) { _fsHideTimer.Stop(); return; }
+            if (FsControls.IsMouseOver) return; // keep while the pointer rests on the bar; timer keeps ticking
+            _fsHideTimer.Stop();
+            FsControls.Visibility = Visibility.Collapsed;
+            Mouse.OverrideCursor = Cursors.None;
+        }
+
+        private void UpdateFsTexts(BrowseItem item)
+        {
+            FsChannel.Text = item.Name;
+            if (item.Kind == ItemKind.Live && !string.IsNullOrEmpty(item.EpgChannelId) && _epg.IsLoaded)
+            {
+                var (now, next) = _epg.GetNowNext(item.EpgChannelId);
+                FsProgram.Text = now != null
+                    ? $"{now.Title}  ·  {now.StartUtc.ToLocalTime():HH:mm}–{now.StopUtc.ToLocalTime():HH:mm}" + (next != null ? $"     Next: {next.Title}" : "")
+                    : "No guide data";
+            }
+            else FsProgram.Text = item.NowTitle;
+        }
+
+        private void FsPrev_Click(object sender, RoutedEventArgs e) { ZapChannel(-1); ShowFsControls(); }
+        private void FsNext_Click(object sender, RoutedEventArgs e) { ZapChannel(+1); ShowFsControls(); }
 
         private void Overlay_KeyDown(object sender, KeyEventArgs e)
         {
-            if (HandleGlobalKey(e.Key, allowZap: true)) e.Handled = true;
+            if (HandleGlobalKey(e.Key)) e.Handled = true;
         }
 
         private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            // Fallback path; when the low-level hook handles a key it swallows it, so this never double-fires.
             if (Keyboard.FocusedElement is TextBoxBase or System.Windows.Controls.PasswordBox) return;
-            if (HandleGlobalKey(e.Key, allowZap: _isFullscreen)) e.Handled = true;
+            if (HandleGlobalKey(e.Key)) e.Handled = true;
         }
 
-        private bool HandleGlobalKey(Key key, bool allowZap)
+        // Called from the keyboard hook (UI thread). Decide fast, act asynchronously, return true to swallow.
+        private bool OnGlobalKey(Key key)
         {
+            if (_dialogOpen || BrowseRoot.Visibility != Visibility.Visible) return false;
+            if (!Native.IsForegroundProcessOurs()) return false;
+            if (Keyboard.FocusedElement is TextBoxBase or System.Windows.Controls.PasswordBox) return false;
+            if (!IsGlobalKey(key)) return false;
+            Dispatcher.BeginInvoke(() => HandleGlobalKey(key));
+            return true;
+        }
+
+        private bool IsGlobalKey(Key key) => key switch
+        {
+            Key.Escape => _isFullscreen,
+            Key.F11 or Key.F or Key.M => true,
+            Key.I => !_isFullscreen,
+            Key.Up or Key.Down or Key.PageUp or Key.PageDown => _isFullscreen,
+            _ => false
+        };
+
+        private bool HandleGlobalKey(Key key)
+        {
+            if (BrowseRoot.Visibility != Visibility.Visible) return false;
             switch (key)
             {
                 case Key.Escape when _isFullscreen: ToggleFullscreen(); return true;
                 case Key.F11: ToggleFullscreen(); return true;
-                case Key.F when BrowseRoot.Visibility == Visibility.Visible: ToggleFullscreen(); return true;
-                case Key.M when BrowseRoot.Visibility == Visibility.Visible: Mute_Click(this, new RoutedEventArgs()); return true;
-                case Key.I when BrowseRoot.Visibility == Visibility.Visible && !_isFullscreen: Info_Click(this, new RoutedEventArgs()); return true;
-                case Key.Up when allowZap: ZapChannel(-1); return true;
-                case Key.Down when allowZap: ZapChannel(+1); return true;
-                case Key.PageUp when allowZap: ZapChannel(-1); return true;
-                case Key.PageDown when allowZap: ZapChannel(+1); return true;
+                case Key.F: ToggleFullscreen(); return true;
+                case Key.M: Mute_Click(this, new RoutedEventArgs()); if (_isFullscreen) ShowFsControls(); return true;
+                case Key.I when !_isFullscreen: Info_Click(this, new RoutedEventArgs()); return true;
+                case Key.Up or Key.PageUp when _isFullscreen: ZapChannel(-1); return true;
+                case Key.Down or Key.PageDown when _isFullscreen: ZapChannel(+1); return true;
                 default: return false;
             }
         }
@@ -792,13 +892,30 @@ namespace IptvPlayer
         {
             if (_mediaPlayer != null) _mediaPlayer.Volume = (int)e.NewValue;
             if (VolumeText != null) VolumeText.Text = $"{(int)e.NewValue}%";
+            if (FsVolumeSlider != null && !_syncingVolume)
+            {
+                _syncingVolume = true;
+                FsVolumeSlider.Value = e.NewValue;
+                _syncingVolume = false;
+            }
+        }
+
+        private void FsVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_syncingVolume || VolumeSlider == null) return;
+            _syncingVolume = true;
+            VolumeSlider.Value = e.NewValue;
+            _syncingVolume = false;
+            if (_isFullscreen) { _fsHideTimer.Stop(); _fsHideTimer.Start(); }
         }
 
         private void Mute_Click(object sender, RoutedEventArgs e)
         {
             if (_mediaPlayer == null) return;
             _mediaPlayer.Mute = !_mediaPlayer.Mute;
-            MuteBtn.Content = _mediaPlayer.Mute ? "\uE74F" : "\uE767";
+            var glyph = _mediaPlayer.Mute ? "\uE74F" : "\uE767";
+            MuteBtn.Content = glyph;
+            FsMuteBtn.Content = glyph;
         }
 
         private void Info_Click(object sender, RoutedEventArgs e)
@@ -830,8 +947,11 @@ namespace IptvPlayer
                 if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
                 WindowState = WindowState.Maximized;
                 FullscreenBtn.Content = "\uE73F";
-                _cursorTimer.Start();
-                if (_nowPlayingItem != null) ShowOsd(_nowPlayingItem);
+                Native.GetCursorPos(out _lastCursor);
+                _pointerTimer.Start();
+                ShowFsControls();                 // visible immediately, with the Exit button; auto-hides after 3 s idle
+                FsHint.Visibility = Visibility.Visible;
+                _hintTimer.Stop(); _hintTimer.Start();
                 Overlay.Focus();
             }
             else
@@ -846,8 +966,12 @@ namespace IptvPlayer
                 ResizeMode = ResizeMode.CanResize;
                 WindowState = _prevState == WindowState.Minimized ? WindowState.Normal : _prevState;
                 FullscreenBtn.Content = "\uE740";
-                _cursorTimer.Stop();
+                _pointerTimer.Stop();
+                _fsHideTimer.Stop();
+                _hintTimer.Stop();
                 Mouse.OverrideCursor = null;
+                FsControls.Visibility = Visibility.Collapsed;
+                FsHint.Visibility = Visibility.Collapsed;
                 Osd.Visibility = Visibility.Collapsed;
             }
         }

@@ -57,8 +57,33 @@ Click "FullscreenBtn"
 Start-Sleep 3
 $r = New-Object Shot2+RECT; [Shot2]::GetWindowRect($hwnd, [ref]$r) | Out-Null
 "fullscreen window rect: $($r.L),$($r.T) $($r.R-$r.L)x$($r.B-$r.T)  screen: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
-foreach ($id in "TopBar","ControlsBar","NowPlayingHeader","InfoPanel") { $e = Find $id; "$id visible in fullscreen: $([bool]$e)" }
+foreach ($id in "TabLive","FullscreenBtn","StatusText","StatResolution") { $e = Find $id; "$id visible in fullscreen: $([bool]($e -and -not $e.Current.IsOffscreen))" }
 Snap $hwnd "C:\Users\Loco\.openclaw\workspace\iptv-player\test\shot-fullscreen.png"
-Start-Sleep 2
+
+# Overlay lives in LibVLCSharp's separate foreground window -> search from the desktop root by process id
+$allWins = $root.FindAll('Children', $cond)
+"process top-level windows: $($allWins.Count)"
+function FindAny($id) { $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id); foreach ($w in $allWins) { $e = $w.FindFirst('Descendants', $c); if ($e) { return $e } }; $null }
+$bc = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "Exit fullscreen"); $exitBtn = $null; foreach ($w in $allWins) { $exitBtn = $w.FindFirst("Descendants", $bc); if ($exitBtn) { break } }
+$fc = FindAny "FsChannel"; if ($fc) { "FsChannel = $($fc.Current.Name)" }
+"Exit fullscreen button present: $([bool]$exitBtn)"
+
+# Exit via keyboard (the way a user would): bring app to foreground, press Esc
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class FG { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }
+"@
+[FG]::SetForegroundWindow($hwnd) | Out-Null; Start-Sleep -Milliseconds 400
+"foreground is ours: $([FG]::GetForegroundWindow() -eq $hwnd)"
+[System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 2
+$r2 = New-Object Shot2+RECT; [Shot2]::GetWindowRect($hwnd, [ref]$r2) | Out-Null
+"after Esc window rect: $($r2.R-$r2.L)x$($r2.B-$r2.T)"
+foreach ($id in "TabLive","FullscreenBtn") { $e = Find $id; "$id visible after Esc: $([bool]($e -and -not $e.Current.IsOffscreen))" }
+
+# And back in via F11, out via the overlay's Exit button
+[System.Windows.Forms.SendKeys]::SendWait("{F11}"); Start-Sleep 2
+$e = Find "TabLive"; "F11 -> TabLive hidden: $(-not $e -or $e.Current.IsOffscreen)"
+$allWins = $root.FindAll('Children', $cond); $exitBtn = $null; foreach ($w in $allWins) { $exitBtn = $w.FindFirst("Descendants", $bc); if ($exitBtn) { break } }
+if ($exitBtn) { $exitBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep 2; $e = Find "TabLive"; "Exit button -> TabLive visible: $([bool]($e -and -not $e.Current.IsOffscreen))" } else { "Exit button not found on second entry" }
 "done; app still running: $(-not $proc.HasExited)"
 $proc | Stop-Process -Force
