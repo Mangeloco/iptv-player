@@ -82,6 +82,18 @@ namespace IptvPlayer
         private long _lastVodTimeMs, _vodLengthMs, _resumeAtMs;
         private static readonly int[] BufferSteps = { 2000, 5000, 8000, 12000, 20000 };
 
+        // ---- backup feeds / VOD / updates ----
+        private List<LiveChannel> _allLive = new();      // whole live list, to find a channel's [BK]/[BK1] copies
+        private int _playGen;                            // bumps on every play/stop: stale async continuations bail out
+        private int _vodFailStreak;
+        private Media? _droppedMedia;
+        private long _vodProgressAnchorMs;
+        private UpdateInfo? _pendingUpdate;
+        private bool _updateBusy;
+        private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(7) };
+        private readonly bool _afterUpdate = Environment.GetCommandLineArgs().Any(a => a.Equals("--after-update", StringComparison.OrdinalIgnoreCase));
+        private sealed record LiveRef(string Id, string Name, string Ext);
+
         // ---- fullscreen ----
         private bool _isFullscreen;
         private WindowState _prevState;
@@ -105,8 +117,26 @@ namespace IptvPlayer
             if (_settings.InfoPanelVisible) InfoPanel.Visibility = Visibility.Visible;
             _settings.BufferMs = Math.Clamp(_settings.BufferMs <= 0 ? 5000 : _settings.BufferMs, 1000, 30000);
             UpdateBufferButton();
+            AutoFeedCheck.IsChecked = _settings.AutoSwitchFeeds;
+            VersionText.Text = $"v{Updater.Current.ToString(3)}";
+            CheckUpdatesBtn.ToolTip = $"Check for updates (v{Updater.Current.ToString(3)})";
+            _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); FeedToast.Visibility = Visibility.Collapsed; };
+            Loaded += async (_, _) =>
+            {
+                if (_afterUpdate && SavedLinesList.SelectedItem != null)
+                {
+                    Log.Write($"started after update to v{Updater.Current.ToString(3)}, reconnecting");
+                    Connect_Click(this, new RoutedEventArgs());
+                }
+                if (_settings.AutoCheckUpdates && (DateTime.UtcNow - _settings.LastUpdateCheckUtc).TotalHours >= 12)
+                {
+                    await Task.Delay(4000);
+                    await CheckForUpdatesAsync(manual: false);
+                }
+            };
 
             LoadSavedLinesIntoUi();
+            StartLibVlcWarmup();
             PreviewKeyDown += MainWindow_PreviewKeyDown;
             SourceInitialized += (_, _) =>
             {
@@ -203,8 +233,14 @@ namespace IptvPlayer
                 BrowseRoot.Visibility = Visibility.Visible;
                 StatusText.Text = $"{new Uri(client.BaseUrl).Host} · {info}" + (client.Servers.Count > 1 ? $" · {client.Servers.Count - 1} backup server(s)" : "");
 
+                if (_libVlc == null)
+                {
+                    StatusText.Text = "Starting the video engine...";
+                    await (_libVlcWarmup ?? StartLibVlcWarmup());
+                }
                 InitVlc();
                 StartPingLoop();
+                _ = LoadAllLiveAsync();
                 _epgTickTimer.Start();
                 _statsTimer.Start();
                 _ = LoadEpgGuideAsync();
@@ -239,6 +275,7 @@ namespace IptvPlayer
             _statsTimer.Stop();
             _pingCts?.Cancel();
             _client = null;
+            _allLive = new();
             _categories.Clear();
             _allItems.Clear();
             _displayed.Clear();
@@ -478,8 +515,7 @@ namespace IptvPlayer
         {
             if (_libVlc != null) return;
             var sw = Stopwatch.StartNew();
-            Core.Initialize();
-            _libVlc = new LibVLC("--no-video-title-show", "--quiet");
+            _libVlc = (_libVlcWarmup ?? StartLibVlcWarmup()).GetAwaiter().GetResult();
             Log.Write($"libvlc {_libVlc.Version} ready in {sw.ElapsedMilliseconds} ms");
             _mediaPlayer = new MediaPlayer(_libVlc) { EnableHardwareDecoding = true, Volume = (int)VolumeSlider.Value };
             VideoViewHost.MediaPlayer = _mediaPlayer;
@@ -509,21 +545,41 @@ namespace IptvPlayer
             // "ended" from the channel we just left must not trigger a reconnect of the channel we just tuned to.
         }
 
+        // LibVLC loads ~300 plugin DLLs; right after an install/update the antivirus scans each one (20 s seen),
+        // so start it in the background at launch instead of freezing the window on Connect.
+        private Task<LibVLC>? _libVlcWarmup;
+        private Task<LibVLC> StartLibVlcWarmup() => _libVlcWarmup = Task.Run(() =>
+        {
+            Core.Initialize();
+            return new LibVLC("--no-video-title-show", "--quiet");
+        });
+
         private void OnStreamDropped(VLCState state)
         {
             if (_nowPlayingItem == null || _currentUrl == null) return;
 
             if (_nowPlayingItem.Kind != ItemKind.Live)
             {
-                // VOD/series: a cut mid-film resumes where it stopped instead of ending the movie.
-                bool realEnd = state == VLCState.Ended && (_vodLengthMs <= 0 || _lastVodTimeMs >= _vodLengthMs - 20000);
-                if (realEnd || _reconnectAttempts >= 30)
+                // VOD/series. Only a known length reached is a real end. VLC also says "ended" when the provider
+                // refuses or drops the request before the film even opened (busy line, 406/403, overloaded server):
+                // that used to show "Ended" after a moment of loading. Now: find out why, then reopen + resume.
+                bool realEnd = state == VLCState.Ended && _vodLengthMs > 0 && _lastVodTimeMs >= _vodLengthMs - 20000;
+                if (realEnd)
                 {
-                    SetHealth(realEnd ? "Ended" : "Stream down", realEnd ? "TextMuted" : "Danger");
+                    Log.Write($"[{_nowPlayingItem.Name}] finished");
+                    SetHealth("Ended", "TextMuted");
                     return;
                 }
+                if (_lastVodTimeMs - _vodProgressAnchorMs > 15000) _vodFailStreak = 0;   // it had been playing fine
+                _vodFailStreak++;
                 _resumeAtMs = Math.Max(0, _lastVodTimeMs - 3000);
-                Log.Write($"[{_nowPlayingItem.Name}] VOD cut ({state}) at {TimeSpan.FromMilliseconds(_lastVodTimeMs):hh\\:mm\\:ss}, resuming");
+                _vodProgressAnchorMs = _resumeAtMs;
+                _streamErrored = true;   // keep StatsTick from overwriting the health text while we reopen
+                Log.Write($"[{_nowPlayingItem.Name}] VOD {state} at {TimeSpan.FromMilliseconds(_lastVodTimeMs):hh\\:mm\\:ss}" +
+                          $" (length {(_vodLengthMs > 0 ? TimeSpan.FromMilliseconds(_vodLengthMs).ToString(@"hh\:mm\:ss") : "unknown")}), failure {_vodFailStreak}");
+                _reconnectTimer.Stop();
+                _ = DiagnoseAndReopenVodAsync(++_playGen);
+                return;
             }
             else Log.Write($"[{_nowPlayingItem.Name}] player reported {state}{(_session != null ? $" (relay {_session.State})" : " (direct)")}");
 
@@ -557,6 +613,8 @@ namespace IptvPlayer
                 _lastVodTimeMs = 0;
                 _vodLengthMs = 0;
                 _resumeAtMs = 0;
+                _vodFailStreak = 0;
+                _vodProgressAnchorMs = 0;
                 Log.Write($"play [{item.Name}] ({item.Kind}) {Log.SafeUrl(url)}");
             }
             _hasPlayed = false;
@@ -581,19 +639,29 @@ namespace IptvPlayer
                 if (!isRetry || _session == null || _session.IsStopped)
                 {
                     if (_session != null) _channelRecoveries += _session.Recoveries;
-                    _session = _relay.Start(_client!.LiveStreamUrls(item.StreamId, item.Extension), item.Name, _settings.BufferMs);
+                    _session = _relay.Start(BuildFeeds(item), item.Name, _settings.BufferMs, _settings.AutoSwitchFeeds);
                     _session.NotTs += s => Dispatcher.BeginInvoke(() => OnRelayNotTs(s));
+                    _session.FeedChanged += (s, from, to, why) => Dispatcher.BeginInvoke(() => OnFeedChanged(s, from, to, why));
+                    var started = _session;
+                    _ = Task.Delay(15000).ContinueWith(_ => Dispatcher.BeginInvoke(() => { if (ReferenceEquals(started, _session)) _ = LogFeedOutcomeAsync(started, started.CurrentFeed); }));
                 }
                 mediaUrl = _session.LocalUrl;
             }
-            else if (_session != null)
+            Task? releasing = null;
+            if (!viaRelay && _session != null)
             {
                 _channelRecoveries += _session.Recoveries;
+                releasing = _session.UpstreamTask;
                 _relay.Stop();
                 _session = null;
             }
+            UpdateFeedButton();
 
-            StartMedia(mediaUrl, item, viaRelay);
+            var gen = ++_playGen;
+            if (releasing != null && !releasing.IsCompleted)
+                _ = StartAfterReleaseAsync(releasing, gen, mediaUrl, item);   // 1-connection lines: free the live slot first
+            else
+                StartMedia(mediaUrl, item, viaRelay);
 
             if (_isFullscreen)
             {
@@ -613,7 +681,13 @@ namespace IptvPlayer
             media.StateChanged += (_, e) =>
             {
                 if (e.State is VLCState.Error or VLCState.Ended)
-                    Dispatcher.BeginInvoke(() => { if (ReferenceEquals(media, _currentMedia)) OnStreamDropped(e.State); });
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        // VLC can report Ended twice for one failed open: handle each media once
+                        if (!ReferenceEquals(media, _currentMedia) || ReferenceEquals(media, _droppedMedia)) return;
+                        _droppedMedia = media;
+                        OnStreamDropped(e.State);
+                    });
             };
             _currentMedia = media;
             _mediaStartedUtc = DateTime.UtcNow;
@@ -674,6 +748,212 @@ namespace IptvPlayer
             PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true);
         }
 
+        // ---------- live -> VOD hand-off ----------
+        private async Task StartAfterReleaseAsync(Task releasing, int gen, string mediaUrl, BrowseItem item)
+        {
+            SetHealth("Opening", "TextMuted");
+            await Task.WhenAny(releasing, Task.Delay(2500));
+            await Task.Delay(400);                         // let the panel register the closed live connection
+            if (gen != _playGen) return;
+            StartMedia(mediaUrl, item, viaRelay: false);
+        }
+
+        // ---------- VOD failure: explain + reopen ----------
+        private async Task DiagnoseAndReopenVodAsync(int gen)
+        {
+            var item = _nowPlayingItem; var url = _currentUrl;
+            if (item == null || url == null) return;
+            SetHealth($"Reopening ({_vodFailStreak})", "Warn");
+            await Task.Delay(800);
+            var (ok, status, detail) = await StreamProbe.ProbeAsync(url);
+            if (gen != _playGen) return;
+
+            string? reason = null;
+            bool busy = false;
+            if (!ok)
+            {
+                var (active, max) = _client != null ? await _client.GetConnectionsAsync() : (null, null);
+                if (gen != _playGen) return;
+                busy = active is int a0 && max is int m0 && m0 > 0 && a0 >= m0;
+                if (active is int a && max is int m && m > 0 && a >= m)
+                    reason = $"Line busy: {a}/{m} connection{(m == 1 ? "" : "s")} in use (another device is watching on this line)";
+                else if (status != 0)
+                    reason = $"Provider refused this title (HTTP {status})";
+                else
+                    reason = $"Provider not reachable ({detail})";
+                Log.Write($"[{item.Name}] VOD check: {(status != 0 ? "HTTP " + status : detail)}; connections {active?.ToString() ?? "?"}/{max?.ToString() ?? "?"}");
+            }
+
+            // a title the provider refuses (403/404) while the line is free is broken on their side: don't keep trying
+            bool brokenTitle = !ok && !busy && status is 403 or 404 or 410;
+            if (_vodFailStreak > 6 || (brokenTitle && _vodFailStreak >= 3))
+            {
+                BufferBadge.Visibility = Visibility.Collapsed;
+                SetHealth("Can't play", "Danger");
+                NowPlayingProgram.Text = (reason ?? "Playback keeps stopping right after it starts") + ". Try again later or pick another title/version.";
+                Log.Write($"[{item.Name}] VOD gave up after {_vodFailStreak - 1} reopen attempts: {reason ?? "unknown"}");
+                return;
+            }
+            int wait = ok ? 0 : Math.Min(2 * _vodFailStreak, 8);
+            if (reason != null)
+            {
+                SetHealth(reason.StartsWith("Line busy") ? "Line busy" : "Provider refused", "Warn");
+                NowPlayingProgram.Text = $"{reason} - retrying in {wait} s";
+            }
+            await Task.Delay(300 + wait * 1000);
+            if (gen != _playGen || _nowPlayingItem != item) return;
+            PlayUrl(url, item, isRetry: true);
+        }
+
+        // ---------- backup feeds ----------
+        private async Task LoadAllLiveAsync()
+        {
+            var c = _client;
+            if (c == null) return;
+            var all = await c.GetLiveStreamsAsync();
+            if (_client == c && all.Count > 0)
+            {
+                _allLive = all;
+                var groups = all.GroupBy(x => FeedMatcher.Parse(x.Name).Key).Count(g => g.Count() > 1);
+                Log.Write($"live list: {all.Count} channels, {groups} with backup feeds");
+            }
+        }
+
+        private List<RelayFeed> BuildFeeds(BrowseItem item)
+        {
+            var me = new LiveRef(item.StreamId, item.Name, item.Extension);
+            IEnumerable<LiveRef> pool = _allLive.Count > 0
+                ? _allLive.Select(c => new LiveRef(c.StreamId, c.Name, "ts"))
+                : _allItems.Where(i => i.Kind == ItemKind.Live).Select(i => new LiveRef(i.StreamId, i.Name, i.Extension));
+            var feeds = new List<RelayFeed>();
+            foreach (var (r, fn) in FeedMatcher.FeedsFor(me, pool, x => x.Name, x => x.Id))
+            {
+                var label = fn.Label;
+                if (feeds.Any(f => f.Label == label)) label = $"{label} #{feeds.Count + 1}";
+                feeds.Add(new RelayFeed(label, r.Id, _client!.LiveStreamUrls(r.Id, r.Ext)));
+            }
+            if (feeds.Count > 1) Log.Write($"[{item.Name}] feeds: {string.Join(", ", feeds.Select(f => $"{f.Label} ({f.StreamId})"))}");
+            return feeds;
+        }
+
+        private void UpdateFeedButton()
+        {
+            var s = _session;
+            if (s == null || s.FeedCount < 2) { FeedBtn.Visibility = Visibility.Collapsed; return; }
+            FeedBtn.Visibility = Visibility.Visible;
+            var text = $"Feed: {s.CurrentFeed.Label} ({s.FeedIndex + 1}/{s.FeedCount})";
+            if (!Equals(FeedBtn.Content, text)) FeedBtn.Content = text;
+        }
+
+        private void Feed_Click(object sender, RoutedEventArgs e)
+        {
+            var s = _session;
+            if (s == null || s.FeedCount < 2) return;
+            s.SwitchFeed((s.FeedIndex + 1) % s.FeedCount, "switched by hand");
+        }
+
+        private void AutoFeed_Changed(object sender, RoutedEventArgs e)
+        {
+            _settings.AutoSwitchFeeds = AutoFeedCheck.IsChecked == true;
+            if (_session != null) _session.AutoSwitchFeeds = _settings.AutoSwitchFeeds;
+            SettingsStore.Save(_settings);
+        }
+
+        private void OnFeedChanged(RelaySession s, RelayFeed from, RelayFeed to, string why)
+        {
+            if (!ReferenceEquals(s, _session)) return;
+            UpdateFeedButton();
+            ShowToast($"Now on {to.Label} feed  ·  {why}");
+            _ = LogFeedOutcomeAsync(s, to);
+        }
+
+        // Diagnostics: did picture and sound keep going on the new feed (it may differ in fps / audio sample rate)?
+        private async Task LogFeedOutcomeAsync(RelaySession s, RelayFeed to)
+        {
+            var m = _currentMedia;
+            if (m == null) return;
+            MediaStats a, b;
+            try { a = m.Statistics; } catch { return; }
+            await Task.Delay(8000);
+            if (!ReferenceEquals(s, _session) || !ReferenceEquals(m, _currentMedia)) return;
+            try { b = m.Statistics; } catch { return; }
+            var pos = _mediaPlayer?.Time ?? 0;
+            Log.Write($"[{s.Label}] 8 s on {to.Label}: video +{b.DecodedVideo - a.DecodedVideo} decoded / +{b.DisplayedPictures - a.DisplayedPictures} shown / +{b.LostPictures - a.LostPictures} lost, " +
+                      $"audio +{b.DecodedAudio - a.DecodedAudio} decoded / +{b.PlayedAudioBuffers - a.PlayedAudioBuffers} played / +{b.LostAudioBuffers - a.LostAudioBuffers} lost, player clock {pos / 1000.0:0.0} s");
+        }
+
+        private void ShowToast(string text)
+        {
+            FeedToastText.Text = text;
+            FeedToast.Visibility = Visibility.Visible;
+            _toastTimer.Stop();
+            _toastTimer.Start();
+        }
+
+        // ---------- updates ----------
+        private async void CheckUpdates_Click(object sender, RoutedEventArgs e) => await CheckForUpdatesAsync(manual: true);
+
+        private async Task CheckForUpdatesAsync(bool manual)
+        {
+            if (_updateBusy) return;
+            _updateBusy = true;
+            try
+            {
+                if (manual) ShowUpdateStatus("Checking for updates…", install: false);
+                var latest = await Updater.GetLatestAsync();
+                _settings.LastUpdateCheckUtc = DateTime.UtcNow;
+                SettingsStore.Save(_settings);
+                if (latest.Version > Updater.Current)
+                {
+                    _pendingUpdate = latest;
+                    Log.Write($"update available: {latest.Tag} (running v{Updater.Current.ToString(3)})");
+                    ShowUpdateStatus($"Update {latest.Tag} available", install: true);
+                }
+                else if (manual) ShowUpdateStatus($"Up to date (v{Updater.Current.ToString(3)})", install: false, autoHide: true);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("update check failed: " + ex.Message);
+                if (manual) ShowUpdateStatus(ex is UpdateFeedException ? ex.Message : "Update check failed: " + ex.Message, install: false, autoHide: true);
+            }
+            finally { _updateBusy = false; }
+        }
+
+        private async void ShowUpdateStatus(string text, bool install, bool autoHide = false)
+        {
+            UpdateText.Text = text; LoginUpdateText.Text = text;
+            var iv = install ? Visibility.Visible : Visibility.Collapsed;
+            UpdateInstallBtn.Visibility = iv; LoginUpdateInstallBtn.Visibility = iv;
+            UpdatePill.Visibility = Visibility.Visible; LoginUpdatePanel.Visibility = Visibility.Visible;
+            if (!autoHide) return;
+            await Task.Delay(8000);
+            if (UpdateText.Text == text) { UpdatePill.Visibility = Visibility.Collapsed; LoginUpdatePanel.Visibility = Visibility.Collapsed; }
+        }
+
+        private void UpdateDismiss_Click(object sender, RoutedEventArgs e) { UpdatePill.Visibility = Visibility.Collapsed; LoginUpdatePanel.Visibility = Visibility.Collapsed; }
+
+        private async void UpdateInstall_Click(object sender, RoutedEventArgs e)
+        {
+            var u = _pendingUpdate;
+            if (u == null || _updateBusy) return;
+            _updateBusy = true;
+            UpdateInstallBtn.IsEnabled = false; LoginUpdateInstallBtn.IsEnabled = false;
+            try
+            {
+                var progress = new Progress<string>(p => { UpdateText.Text = $"{u.Tag}: {p}"; LoginUpdateText.Text = UpdateText.Text; });
+                await Updater.InstallAsync(u, progress);
+                SaveSettings();
+                Application.Current.Shutdown();   // the setup / swap script restarts the new version
+            }
+            catch (Exception ex)
+            {
+                Log.Write("update install failed: " + ex.Message);
+                ShowUpdateStatus("Update failed: " + ex.Message, install: true);
+                UpdateInstallBtn.IsEnabled = true; LoginUpdateInstallBtn.IsEnabled = true;
+            }
+            finally { _updateBusy = false; }
+        }
+
         private void UpdateBufferButton() => BufferBtn.Content = $"Buffer {_settings.BufferMs / 1000.0:0.#} s";
 
         private void Buffer_Click(object sender, RoutedEventArgs e)
@@ -692,6 +972,7 @@ namespace IptvPlayer
 
         private void StopPlayback()
         {
+            _playGen++;
             _reconnectTimer.Stop();
             try { _mediaPlayer?.Stop(); } catch { }
             _relay.Stop();
@@ -838,15 +1119,17 @@ namespace IptvPlayer
             else if (s == null) StatLink.Text = _directFallback ? "Direct (not MPEG-TS)" : "Direct (relay off)";
             else StatLink.Text = s.State switch
             {
-                UpstreamState.Streaming => $"OK · {s.CurrentHost}",
-                UpstreamState.Recovering => $"Reconnecting {(DateTime.UtcNow - s.RecoveringSinceUtc).TotalSeconds:0}s · {s.CurrentHost}",
-                UpstreamState.Connecting => $"Connecting · {s.CurrentHost}",
+                UpstreamState.Streaming => $"OK · {FeedTag(s)}{s.CurrentHost}",
+                UpstreamState.Recovering => $"Reconnecting {(DateTime.UtcNow - s.RecoveringSinceUtc).TotalSeconds:0}s · {FeedTag(s)}{s.CurrentHost}",
+                UpstreamState.Connecting => $"Connecting · {FeedTag(s)}{s.CurrentHost}",
                 _ => "Idle"
             };
             var seamless = _channelRecoveries + (s?.Recoveries ?? 0);
             var lastIssue = s != null && s.LastIssue.Length > 0 ? $" · last {s.LastIssueAt:HH:mm} {s.LastIssue}" : "";
             StatRecoveries.Text = _nowPlayingItem.Kind != ItemKind.Live ? "—"
-                : $"{seamless}" + (_playerRestarts > 0 ? $" · {_playerRestarts} restart{(_playerRestarts == 1 ? "" : "s")}" : "") + lastIssue;
+                : $"{seamless}" + (s is { FeedSwitches: > 0 } ? $" · {s.FeedSwitches} feed switch{(s.FeedSwitches == 1 ? "" : "es")}" : "") + (_playerRestarts > 0 ? $" · {_playerRestarts} restart{(_playerRestarts == 1 ? "" : "s")}" : "") + lastIssue;
+
+            UpdateFeedButton();
 
             // picture-frozen badge (live): tell the room what's happening instead of a silent freeze
             var frozenFor = (DateTime.UtcNow - _lastProgressUtc).TotalSeconds;
@@ -876,6 +1159,8 @@ namespace IptvPlayer
             if (_isFullscreen && FsControls.Visibility == Visibility.Visible)
                 FsStats.Text = string.Join("   ·   ", new[] { StatResolution.Text, StatVideo.Text, StatBitrate.Text, HealthText.Text }.Where(s => !string.IsNullOrEmpty(s) && s != "—"));
         }
+
+        private static string FeedTag(RelaySession s) => s.FeedCount > 1 ? s.CurrentFeed.Label + " · " : "";
 
         private void SetHealth(string text, string brushKey)
         {

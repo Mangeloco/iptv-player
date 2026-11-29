@@ -6,6 +6,9 @@ param(
   [int]$Seconds = 120,
   [int]$Relay = 1,
   [int]$BufferMs = 5000,
+  [string]$CategoryId = "1",
+  [string]$StreamId = "1",
+  [int]$AutoFeeds = 1,
   [string]$Exe = "C:\Users\Loco\.openclaw\workspace\iptv-player\bin\Release\net8.0-windows\IptvPlayer.exe"
 )
 $ErrorActionPreference = "Stop"
@@ -13,10 +16,10 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Security
 
 $appData = Join-Path $env:APPDATA "IptvPlayer"; New-Item -ItemType Directory -Force $appData | Out-Null
 $enc = [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes("test"), $null, 'CurrentUser'))
-$prof = ConvertTo-Json @([pscustomobject]@{ Name="test@http://127.0.0.1:8089"; ServerUrl="http://127.0.0.1:8089"; Username="test"; PasswordEncrypted=$enc; BackupServers="" })
-if (-not $prof.TrimStart().StartsWith('[')) { $prof = "[$prof]" }
-[IO.File]::WriteAllText("$appData\profiles.json", $prof)
-$set = [pscustomobject]@{ Volume=0; InfoPanelVisible=$true; LastTab="Live"; LastCategoryId="1"; LastStreamId="1"; LastProfileKey="test@http://127.0.0.1:8089"; BufferMs=$BufferMs; UseRelay=[bool]$Relay } | ConvertTo-Json
+# add/refresh the mock line without touching other saved lines (python: PS 5.1 mangles JSON arrays)
+$env:SOAK_ENC = $enc
+python -I -c "import json,os;p=os.path.join(os.environ['APPDATA'],'IptvPlayer','profiles.json');d=json.load(open(p,encoding='utf-8-sig')) if os.path.exists(p) else [];d=[x for x in d if '127.0.0.1' not in x['ServerUrl']]+[dict(Name='test@http://127.0.0.1:8089',ServerUrl='http://127.0.0.1:8089',Username='test',PasswordEncrypted=os.environ['SOAK_ENC'],BackupServers='')];json.dump(d,open(p,'w',encoding='utf-8'),indent=2)"
+$set = [pscustomobject]@{ Volume=0; InfoPanelVisible=$true; LastTab="Live"; LastCategoryId=$CategoryId; LastStreamId=$StreamId; LastProfileKey="test@http://127.0.0.1:8089"; BufferMs=$BufferMs; UseRelay=[bool]$Relay; AutoSwitchFeeds=[bool]$AutoFeeds; AutoCheckUpdates=$false } | ConvertTo-Json
 [IO.File]::WriteAllText("$appData\settings.json", $set)
 
 Get-Process IptvPlayer -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -46,7 +49,7 @@ for ($s = 0; $s -lt $Seconds; $s++) {
   if ($prev -ge 0 -and $shown -le $prev -and $shown -ge 0) { $frozen++; $run++; if ($run -gt $longest) { $longest = $run } } else { $run = 0 }
   # a restart resets the counter to 0: treat a drop as "not frozen" only if it moves again next second
   $prev = $shown
-  if ($s % 15 -eq 14) { "[{0,3}s] health='{1}' link='{2}' cuts='{3}' frames={4}" -f ($s+1), (Txt "HealthText"), (Txt "StatLink"), (Txt "StatRecoveries"), $txt }
+  if ($s % 15 -eq 14) { "[{0,3}s] health='{1}' link='{2}' cuts='{3}' frames={4} feed='{5}'" -f ($s+1), (Txt "HealthText"), (Txt "StatLink"), (Txt "StatRecoveries"), $txt, $(if ($fb = Find "FeedBtn") { $fb.Current.Name } else { "" }) }
 }
 ""
 "RESULT relay=$Relay buffer=${BufferMs}ms: frozen $frozen of $Seconds s, longest freeze $longest s"

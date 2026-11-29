@@ -20,6 +20,13 @@ namespace IptvPlayer.Services
 
         /// <summary>Play live channels through the local cut-proof relay (recommended). false = VLC talks to the provider directly.</summary>
         public bool UseRelay { get; set; } = true;
+
+        /// <summary>Live: move to the channel's [BK]/[BK1]... copy by itself when the current feed keeps cutting.</summary>
+        public bool AutoSwitchFeeds { get; set; } = true;
+
+        /// <summary>Look for a new release at startup (at most every 12 h) and offer it; never installs on its own.</summary>
+        public bool AutoCheckUpdates { get; set; } = true;
+        public DateTime LastUpdateCheckUtc { get; set; }
     }
 
     public static class SettingsStore

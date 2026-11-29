@@ -31,7 +31,9 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 - True fullscreen: video only. Move the mouse for a control bar (channel/programme, prev/next, mute, volume, live stats, **Exit fullscreen**); it and the cursor hide after 3 s idle. Double-click video, F11 or F toggles; Esc exits. Keys are captured with a low-level keyboard hook so they work even when the video surface has focus. Mouse wheel over the video = volume.
 - Stream info panel (I key / info button): resolution + HD/FHD/4K tag, video codec + fps, audio codec/channels/rate, live stream bitrate, PC-wide download rate, data used this session, stream health, frames shown/dropped, demux errors, server TCP latency, average bitrate, watch time
 - **Cut-proof live TV (v2.2)** — see "How provider cuts are handled" below
-- VOD / series resume at the same position if the connection drops mid-film
+- **Backup feeds (v2.3)** — channels with `[BK]` / `[BK1]` copies switch between them by themselves (see below)
+- **In-app updates (v2.3)** — check / download / verify / install from inside the app (see "Updates")
+- Movies / series: a refused or dropped request is reopened and resumed instead of showing "Ended"; titles the provider won't serve and a busy line get a clear message
 - Remembers volume, info-panel state, last tab/category/channel and resumes it on next launch
 - Series: season/episode picker
 - Keyboard: Up/Down or PgUp/PgDn = zap (fullscreen), Enter = play selected, M = mute, I = info, F/F11 = fullscreen, Esc = exit fullscreen
@@ -77,6 +79,31 @@ Measured with the chaos mock (a drop / 6 s stall / 40 %-speed slowdown every 8-2
 | v2.1 (VLC direct) | 57 | yes | 3 black-screen reconnects |
 | v2.2 (relay) | 6 | 0 | 0 — every cut absorbed |
 
+## Backup feeds ([BK], [BK1] ...)
+
+MegaOTT carries several copies of the big channels, e.g. `AR| BEIN SPORTS 01 HD`, `AR| BEIN SPORTS 01 HD [BK]`,
+`AR| BEIN SPORTS 01 HD [BK1]` (110 channels on the line have backups). When you play one, the app finds its copies
+(same name once the `[BK..]` tag is removed, `Services/FeedMatcher.cs`) and hands all of them to the relay.
+
+- **Auto backup** (tick box, bottom bar, on by default): the relay leaves a feed that is down (3 failed connects),
+  keeps failing for a while, or was cut 3 times in 2 minutes, and moves to the next copy. It stays there (no
+  ping-pong back to Main); 45 s cool-down between automatic switches.
+- **Feed button** (`Feed: Main (1/3)`, only shown when the channel has copies): switch by hand.
+- Switching is seamless: the relay stitches the new feed onto the old one exactly like a reconnect, so VLC keeps
+  playing (tested on the real line between Bein 01 Main/BK/BK1, which differ in frame rate and audio sample rate:
+  no player restart, no lost frames, new feed streaming 0.3-0.4 s after the switch).
+- A toast on the video says which feed is on and why; the info panel shows the feed, the log records every switch.
+
+## Updates
+
+The app checks GitHub Releases at startup (at most every 12 h; never installs by itself) and offers
+**Update vX.Y.Z available → Install** in the top bar or on the login screen; the ⟳ button in the top bar and
+"Check for updates" on the login screen check on demand. Install = download → verify against `SHA256SUMS.txt`
+(mismatch = refused) → run the setup silently (`/RELAUNCH=1`) → the new version starts by itself and reconnects to the
+last line/channel. Portable copies (no `unins000.exe` next to the exe) download the zip instead and swap their folder
+after the app exits. **Requires the GitHub repo to be public** (anonymous clients can't see private releases).
+`IPTVPLAYER_UPDATE_URL` overrides the feed (used by the tests).
+
 ## Requirements
 
 - Windows 10/11 or Server 2022 with the **.NET 8 Desktop Runtime** (x64). If it is missing, Windows shows "You must install .NET to run this application" — install it from https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe and relaunch.
@@ -88,6 +115,11 @@ Measured with the chaos mock (a drop / 6 s stall / 40 %-speed slowdown every 8-2
 - `test/drive_ui.ps1` — seeds a saved line, connects via UI Automation, reads the stats panel, checks fullscreen.
 - `test/soak.ps1 -Seconds 180 -Relay 1 -BufferMs 5000` — plays a channel and samples the frame counter every second; reports frozen seconds + the app log. Run the mock with `--chaos` first; `-Relay 0` gives the old direct-VLC behaviour for comparison.
 - `test/zap_test.ps1` — channel switching, buffer change re-attach, stop.
+- `test/vod_test.ps1 [-ServerMatch <part of your server URL>] [-LiveCategoryId 51 -LiveStreamId 7866]` — plays the first movie and the first series episode through the picker (optionally after a live channel); `-MovieIndex 1` on the mock = the always-403 title.
+- `test/feed_test.ps1 -CategoryId 3 -StreamId 11 -Switches 3` — presses the Feed button and checks the picture never restarts. Mock: `--bad-stream 11 --chaos drop,stall` + `soak.ps1 -CategoryId 3 -StreamId 11` tests the automatic switch.
+- `test/update_test.ps1 -Mode installed|portable` — installs/unpacks an old build, updates it through the UI from the mock's fake GitHub feed (`--update-dir`, `--update-tag`), verifies the new version relaunched and reconnected.
+
+The mock also serves movies (`--vod-406-first N` refuses the first N requests like an overloaded panel), a series with two seasons, and channels with `[BK]`/`[BK1]` copies. Run with care on a real 1-connection line: anything you play there kicks off whoever is watching.
 
 UI Automation needs a real desktop session: from a service/session 0 shell, launch the scripts through an interactive scheduled task (`New-ScheduledTaskPrincipal -LogonType Interactive`). On a locked desktop SendKeys is denied; `zap_test.ps1` posts WM_KEYDOWN instead.
 

@@ -197,6 +197,18 @@ namespace IptvPlayer.Services
             }
         }
 
+        /// <summary>(active, max) connections from the panel; nulls when it can't tell. Used to explain refusals.</summary>
+        public async Task<(int? active, int? max)> GetConnectionsAsync(CancellationToken ct = default)
+        {
+            try
+            {
+                var u = JObject.Parse(await _http.GetStringAsync(ApiUrl(""), ct))["user_info"];
+                return (int.TryParse(u?["active_cons"]?.ToString(), out var a) ? a : null,
+                        int.TryParse(u?["max_connections"]?.ToString(), out var m) ? m : null);
+            }
+            catch { return (null, null); }
+        }
+
         /// <summary>Same channel on every known server, current one first.</summary>
         public List<string> LiveStreamUrls(string streamId, string ext = "ts") =>
             _servers.Select(b => $"{b}/live/{Uri.EscapeDataString(Username)}/{Uri.EscapeDataString(Password)}/{streamId}.{ext}").ToList();

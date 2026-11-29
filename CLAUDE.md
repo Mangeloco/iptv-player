@@ -43,6 +43,26 @@ off-the-shelf player was expensive, buggy or laggy.
 - Not yet exercised against the real MegaOTT line, HLS fallback path, VOD resume and backup rotation are untested
   (mock has no VOD/HLS/second server).
 
+## v2.3 (2026-11-29): backup feeds, in-app updates, VOD fix
+- Real line facts (MegaOTT): **max_connections = 1** — every stream test kicks the cafe TV;
+  check `active_cons` (player_api user_info) first. 3121 live channels, 110 with backups named `NAME [BK]`, `NAME [BK1]`
+  in the same category (Bein: category 51 "AR | BEIN SPORTS", Bein 01 HD = 7866 / [BK] 4011 / [BK1] 2100). Feeds share
+  PIDs (0x100 H.264, 0x101 AAC, PMT 4096) but differ in fps (25/50) and audio rate (44.1/48k) — stitching still seamless.
+  VOD: `/movie/` 302-redirects to a token URL (reusable, survives seeking); no User-Agent = connection reset; some
+  titles 403 permanently; occasional transient 406.
+- "Movies/series start loading then Ended" = VLC reports **Ended** (not Error) when the provider refuses the open
+  (406/403/busy). Old code took Ended with unknown length as a real end. Now `OnStreamDropped` → `DiagnoseAndReopenVodAsync`
+  (StreamProbe + `GetConnectionsAsync` to explain, reopen+resume, give up after 3 for a broken title / 6 otherwise).
+  Live→VOD waits for the relay's upstream to close (1-connection lines). StreamProbe runs only after a failure.
+- Feeds: `FeedMatcher` (name minus `[BK..]` tag) + `RelayFeed` list per `RelaySession`; auto-switch policy and manual
+  `SwitchFeed` live in the relay (see README "Backup feeds"). Full live list cached per session (`_allLive`).
+- Updates: `Services/Updater.cs` (GitHub releases/latest → Setup or portable zip → SHA256SUMS check → `/SILENT ...
+  /RELAUNCH=1`; installer `[Run]` relaunches with `--after-update` only when `/RELAUNCH=1`, so CI's silent smoke test is
+  unaffected). `--after-update` auto-connects the last line. **Repo must be public** for anonymous release access.
+- LibVLC is created on a background thread at launch (`StartLibVlcWarmup`): AV scanning after install made it take ~20 s.
+- Real-line test credentials live only in the app's DPAPI profile on this host; probe helpers in
+  `C:\Users\Administrator\iptv-probe\line.py` read them from there (never put them in files/commits).
+
 ## User data / secrets
 - Saved lines: `%AppData%\IptvPlayer\profiles.json` (password DPAPI-encrypted, CurrentUser scope). Settings: `%AppData%\IptvPlayer\settings.json`.
 - Never commit profiles/settings json, test media, screenshots, `publish/`, or `*.zip` (Loco keeps a ~90 MB `publish.zip` in the folder). `.gitignore` already covers these.

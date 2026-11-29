@@ -27,3 +27,4 @@ settings.json
 # installer build output
 installer/Output/
 
+test/test.mp4

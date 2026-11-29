@@ -9,6 +9,9 @@ namespace IptvPlayer.Services
 {
     public enum UpstreamState { Idle, Connecting, Streaming, Recovering }
 
+    /// <summary>One version of a channel (e.g. "Main", "BK", "BK1") and the URLs it can be fetched from (one per server).</summary>
+    public sealed record RelayFeed(string Label, string StreamId, IReadOnlyList<string> Urls);
+
     /// <summary>
     /// Local "cut-proof" relay for live MPEG-TS channels.
     ///
@@ -46,7 +49,7 @@ namespace IptvPlayer.Services
 
         public RelaySession? Current { get { lock (_gate) return _session; } }
 
-        public RelaySession Start(IReadOnlyList<string> upstreamUrls, string label, int playerBufferMs)
+        public RelaySession Start(IReadOnlyList<RelayFeed> feeds, string label, int playerBufferMs, bool autoSwitchFeeds)
         {
             EnsureListening();
             lock (_gate)
@@ -55,7 +58,7 @@ namespace IptvPlayer.Services
                 prev?.Stop();
                 // The new session waits for the previous upstream socket to close first: many lines allow only one
                 // connection, and overlapping them gets "HTTP 403/509 max connections" from the provider.
-                _session = new RelaySession(_http, upstreamUrls, label, _port, prev?.UpstreamTask, playerBufferMs);
+                _session = new RelaySession(_http, feeds, label, _port, prev?.UpstreamTask, playerBufferMs) { AutoSwitchFeeds = autoSwitchFeeds };
                 _session.Begin();
                 return _session;
             }
@@ -160,7 +163,16 @@ namespace IptvPlayer.Services
         private const string UserAgent = "VLC/3.0.21 LibVLC/3.0.21";
 
         private readonly HttpClient _http;
-        private readonly IReadOnlyList<string> _urls;
+        private readonly IReadOnlyList<RelayFeed> _feeds;
+        private volatile int _feedIdx;
+        private volatile int _pendingFeed = -1;
+        private string _pendingReason = "";
+        private readonly Queue<DateTime> _incidents = new();
+        private DateTime _feedSwitchedUtc = DateTime.MinValue;   // no cool-down before the first switch
+        private bool _streamedOnFeed;
+        private bool _feedJustSwitched;
+        private CancellationTokenSource? _connCts;
+        private IReadOnlyList<string> _urls => _feeds[_feedIdx].Urls;
         private readonly int _port;
         private readonly Task? _previous;
         private readonly CancellationTokenSource _cts = new();
@@ -198,15 +210,34 @@ namespace IptvPlayer.Services
         public long UpstreamBytes => Interlocked.Read(ref _upstreamBytes);
         public bool IsStopped => _cts.IsCancellationRequested;
 
+        /// <summary>Switch to the next backup feed by itself when the current one keeps cutting or is down.</summary>
+        public volatile bool AutoSwitchFeeds;
+        public int FeedCount => _feeds.Count;
+        public int FeedIndex => _feedIdx;
+        public RelayFeed CurrentFeed => _feeds[_feedIdx];
+        public int FeedSwitches { get; private set; }
+
+        /// <summary>Raised (thread pool) after the relay moved to another feed: (session, from, to, reason).</summary>
+        public event Action<RelaySession, RelayFeed, RelayFeed, string>? FeedChanged;
+
+        /// <summary>Manually move to another feed (seamless: same stitching as a reconnect).</summary>
+        public void SwitchFeed(int index, string reason)
+        {
+            if (_feeds.Count < 2 || index < 0 || index >= _feeds.Count || index == _feedIdx) return;
+            _pendingReason = reason;
+            _pendingFeed = index;
+            try { _connCts?.Cancel(); } catch { }
+        }
+
         /// <summary>Raised (thread pool) when the provider sends something the relay can't carry (HLS playlist etc.).</summary>
         public event Action<RelaySession>? NotTs;
 
-        internal RelaySession(HttpClient http, IReadOnlyList<string> urls, string label, int port, Task? previous, int playerBufferMs)
+        internal RelaySession(HttpClient http, IReadOnlyList<RelayFeed> feeds, string label, int port, Task? previous, int playerBufferMs)
         {
             // take a fresh connection once the provider has eaten ~40% of the player's buffer
             _lagLimitSec = Math.Clamp(playerBufferMs / 1000.0 * 0.4, 1.0, 2.5);
             _http = http;
-            _urls = urls.Count > 0 ? urls : throw new ArgumentException("no upstream url");
+            _feeds = feeds.Count > 0 && feeds.All(f => f.Urls.Count > 0) ? feeds : throw new ArgumentException("no upstream url");
             Label = label;
             _port = port;
             _previous = previous;
@@ -258,6 +289,14 @@ namespace IptvPlayer.Services
 
             while (!ct.IsCancellationRequested)
             {
+                if (_pendingFeed >= 0)
+                {
+                    var target = _pendingFeed;
+                    _pendingFeed = -1;
+                    ApplyFeedSwitch(target, _pendingReason);
+                    idx = 0;
+                }
+                if (idx >= _urls.Count) idx = 0;
                 var url = _urls[idx];
                 string host;
                 try { host = new Uri(url).Authority; } catch { host = "?"; }
@@ -275,7 +314,10 @@ namespace IptvPlayer.Services
                     req.Headers.TryAddWithoutValidation("Accept", "*/*");
                     req.Headers.ConnectionClose = true;
 
-                    using var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    _connCts = connCts;
+                    if (_pendingFeed >= 0) connCts.Cancel();
+                    using var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(connCts.Token);
                     hdrCts.CancelAfter(HeaderTimeout);
                     using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token);
                     if (!resp.IsSuccessStatusCode)
@@ -290,18 +332,19 @@ namespace IptvPlayer.Services
                         return;
                     }
 
-                    using var body = await resp.Content.ReadAsStreamAsync(ct);
+                    using var body = await resp.Content.ReadAsStreamAsync(connCts.Token);
                     aligner.Reset();
                     retimer.NewConnection();
                     while (true)
                     {
-                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(connCts.Token);
                         _readCts = readCts;
                         readCts.CancelAfter(bytesThisConn > 0 ? StallTimeout : FirstByteTimeout);
                         int n;
                         try { n = await body.ReadAsync(buf, readCts.Token); }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                         {
+                            if (_pendingFeed >= 0) { forced = true; throw new FeedSwitchRequested(); }
                             var fr = _forcedReason;
                             _forcedReason = null;
                             if (fr != null) { forced = true; throw new UpstreamIssue(fr); }
@@ -337,7 +380,12 @@ namespace IptvPlayer.Services
 
                         if (State != UpstreamState.Streaming)
                         {
-                            if (everStreamed)
+                            if (_feedJustSwitched)
+                            {
+                                _feedJustSwitched = false;
+                                Log.Write($"[{Label}] streaming {CurrentFeed.Label} ({CurrentFeed.StreamId}) {(DateTime.UtcNow - _feedSwitchedUtc).TotalSeconds:0.0} s after the switch");
+                            }
+                            else if (everStreamed)
                             {
                                 Recoveries++;
                                 Log.Write($"[{Label}] recovered on {host} after {(DateTime.UtcNow - RecoveringSinceUtc).TotalSeconds:0.0} s (recovery #{Recoveries})");
@@ -346,6 +394,7 @@ namespace IptvPlayer.Services
                             State = UpstreamState.Streaming;
                             _streamingSinceUtc = DateTime.UtcNow;
                             everStreamed = true;
+                            _streamedOnFeed = true;
                         }
                         if (ConsecutiveFailures > 0 && bytesThisConn > 512 * 1024) ConsecutiveFailures = 0;
 
@@ -360,12 +409,14 @@ namespace IptvPlayer.Services
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (FeedSwitchRequested) { continue; }
+                catch (OperationCanceledException) when (_pendingFeed >= 0) { continue; }
                 catch (UpstreamIssue ex) { issue = ex.Message; }
                 catch (OperationCanceledException) { issue = "provider did not answer in time"; }
                 catch (HttpRequestException ex) { issue = "network: " + Short(ex); }
                 catch (IOException ex) { issue = "connection dropped: " + Short(ex); }
                 catch (Exception ex) { issue = ex.GetType().Name + ": " + ex.Message; }
-                finally { _readCts = null; }
+                finally { _readCts = null; _connCts = null; }
 
                 if (ct.IsCancellationRequested) break;
 
@@ -374,7 +425,26 @@ namespace IptvPlayer.Services
                 ConsecutiveFailures++;
                 LastIssue = issue;
                 LastIssueAt = DateTime.Now;
-                Log.Write($"[{Label}] cut: {issue} · host {host} · {bytesThisConn / 1024:N0} KB on this connection · attempt {ConsecutiveFailures}");
+                Log.Write($"[{Label}] cut: {issue} · {CurrentFeed.Label} on {host} · {bytesThisConn / 1024:N0} KB on this connection · attempt {ConsecutiveFailures}");
+
+                // backup feeds: leave a feed that is down or keeps cutting
+                var now = DateTime.UtcNow;
+                _incidents.Enqueue(now);
+                while (_incidents.Count > 0 && (now - _incidents.Peek()).TotalSeconds > 120) _incidents.Dequeue();
+                if (AutoSwitchFeeds && _feeds.Count > 1)
+                {
+                    var sinceSwitch = (now - _feedSwitchedUtc).TotalSeconds;
+                    string? why = null;
+                    if (!_streamedOnFeed && ConsecutiveFailures >= 3) why = $"{CurrentFeed.Label} not answering ({issue})";
+                    else if (ConsecutiveFailures >= 4 && sinceSwitch > 20) why = $"{CurrentFeed.Label} down for {(now - RecoveringSinceUtc).TotalSeconds:0} s";
+                    else if (_incidents.Count >= 3 && sinceSwitch > 45) why = $"{CurrentFeed.Label} cut {_incidents.Count} times in 2 min";
+                    if (why != null)
+                    {
+                        ApplyFeedSwitch((_feedIdx + 1) % _feeds.Count, why);
+                        idx = 0;
+                        continue;   // connect to the new feed immediately
+                    }
+                }
 
                 // after two failures in a row on one server, try the next one (if the line has backups)
                 if (!forced && _urls.Count > 1 && ConsecutiveFailures % 2 == 0) idx = (idx + 1) % _urls.Count;
@@ -382,13 +452,31 @@ namespace IptvPlayer.Services
                 // first retry is immediate: most cuts are a single dropped connection
                 int delay = forced ? 0 : ConsecutiveFailures switch { 1 => 0, 2 => 400, 3 => 1000, 4 => 2000, 5 => 3000, _ => 5000 };
                 // "max connections" / overload answers: give the provider time to release our previous socket
-                if (status is 403 or 429 or 456 or 458 or 503 or 509 or 551) delay = Math.Max(delay, 1500);
-                if (delay > 0)
+                if (status is 403 or 406 or 429 or 456 or 458 or 503 or 509 or 551) delay = Math.Max(delay, 1500);
+                // wait, but wake up at once for a manual feed switch
+                for (int waited = 0; waited < delay && _pendingFeed < 0; waited += 100)
                 {
-                    try { await Task.Delay(delay, ct); } catch { break; }
+                    try { await Task.Delay(100, ct); } catch { break; }
                 }
             }
             State = UpstreamState.Idle;
+        }
+
+        private void ApplyFeedSwitch(int target, string reason)
+        {
+            var from = CurrentFeed;
+            _feedIdx = target;
+            _incidents.Clear();
+            _feedSwitchedUtc = DateTime.UtcNow;
+            _streamedOnFeed = false;
+            _feedJustSwitched = true;
+            RecoveringSinceUtc = DateTime.UtcNow;
+            ConsecutiveFailures = 0;
+            FeedSwitches++;
+            var to = CurrentFeed;
+            Log.Write($"[{Label}] feed switch {from.Label} -> {to.Label}: {reason}");
+            var h = FeedChanged;
+            if (h != null) _ = Task.Run(() => { try { h(this, from, to, reason); } catch { } });
         }
 
         private async Task IdleWatchAsync()
@@ -462,6 +550,7 @@ namespace IptvPlayer.Services
 
         private readonly record struct Chunk(long Ticks, byte[] Data);
         private sealed class UpstreamIssue : Exception { public UpstreamIssue(string m) : base(m) { } }
+        private sealed class FeedSwitchRequested : Exception { }
     }
 
     /// <summary>

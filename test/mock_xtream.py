@@ -8,7 +8,12 @@ Chaos mode emulates a provider under heavy load. Each live connection gets a ran
   drop  - server closes the connection
   stall - socket stays open but no bytes for 6 s
   slow  - delivers at ~40% of real time for 12 s
-usage: python mock_xtream.py [port] [--chaos drop,stall,slow] [--seed N]
+Also: backup feeds ("AR| TEST SPORTS 01 HD" + [BK] + [BK1], ids 11/12/13), movies + series with HTTP Range
+support, and a fake GitHub "releases/latest" feed for the in-app updater.
+  --bad-stream ID    only this live stream id gets chaos (and much more of it: an event every 3-6 s)
+  --vod-406-first N  answer the first N movie/episode requests with HTTP 406 (provider refusing under load)
+  --update-dir DIR   serve DIR as release assets at /gh/latest (tag from --update-tag, default v9.9.9)
+usage: python mock_xtream.py [port] [--chaos drop,stall,slow] [--seed N] [--bad-stream 11] ...
 Falls back to looping test.ts when ffmpeg isn't found.
 """
 import json, os, random, socket, subprocess, sys, threading, time
@@ -22,6 +27,13 @@ if "--chaos" in args:
     CHAOS = [c for c in args[args.index("--chaos") + 1].split(",") if c]
 if "--seed" in args:
     random.seed(int(args[args.index("--seed") + 1]))
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+BAD_STREAM = opt("--bad-stream")
+VOD_406 = [int(opt("--vod-406-first", "0"))]
+UPDATE_DIR = opt("--update-dir")
+UPDATE_TAG = opt("--update-tag", "v9.9.9")
+MP4 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test.mp4")
 HERE = os.path.dirname(os.path.abspath(__file__))
 TS = os.path.join(HERE, "test.ts")
 FFMPEG = next((p for p in (os.path.join(HERE, "..", "..", "ffmpeg.exe"), "ffmpeg") if os.path.exists(p) or p == "ffmpeg"), None)
@@ -124,13 +136,37 @@ class H(BaseHTTPRequestHandler):
             if action == "":
                 return self._json({"user_info": {"auth": 1, "status": "Active", "username": "test", "exp_date": "1800000000", "max_connections": "1"}, "server_info": {"url": "127.0.0.1", "port": str(PORT)}})
             if action == "get_live_categories":
-                return self._json([{"category_id": "1", "category_name": "Sports", "parent_id": 0}, {"category_id": "2", "category_name": "News", "parent_id": 0}])
+                return self._json([{"category_id": "1", "category_name": "Sports", "parent_id": 0}, {"category_id": "2", "category_name": "News", "parent_id": 0}, {"category_id": "3", "category_name": "AR | TEST BEIN", "parent_id": 0}])
             if action == "get_live_streams":
-                return self._json([
+                cat = q.get("category_id", [None])[0]
+                feeds = [
+                    {"num": 11, "name": "AR| TEST SPORTS 01 HD", "stream_type": "live", "stream_id": 11, "stream_icon": "", "epg_channel_id": "ch1.test", "category_id": "3", "tv_archive": 0},
+                    {"num": 12, "name": "AR| TEST SPORTS 01 HD [BK]", "stream_type": "live", "stream_id": 12, "stream_icon": "", "epg_channel_id": "ch1.test", "category_id": "3", "tv_archive": 0},
+                    {"num": 13, "name": "AR| TEST SPORTS 01 HD [BK1]", "stream_type": "live", "stream_id": 13, "stream_icon": "", "epg_channel_id": "ch1.test", "category_id": "3", "tv_archive": 0},
+                ]
+                if cat == "3": return self._json(feeds)
+                base = [
                     {"num": 1, "name": "Test Sports HD", "stream_type": "live", "stream_id": 1, "stream_icon": "", "epg_channel_id": "ch1.test", "category_id": "1", "tv_archive": 0},
                     {"num": 2, "name": "Test Arena", "stream_type": "live", "stream_id": 2, "stream_icon": "", "epg_channel_id": "ch2.test", "category_id": "1", "tv_archive": 0},
                     {"num": 3, "name": "No-EPG Channel", "stream_type": "live", "stream_id": 3, "stream_icon": "", "epg_channel_id": "", "category_id": "1", "tv_archive": 0},
+                ]
+                return self._json(base if cat else base + feeds)
+            if action == "get_vod_categories":
+                return self._json([{"category_id": "10", "category_name": "Test Movies", "parent_id": 0}])
+            if action == "get_vod_streams":
+                return self._json([
+                    {"num": 1, "name": "Test Movie (plays)", "stream_type": "movie", "stream_id": 100, "stream_icon": "", "rating": "7.1", "category_id": "10", "container_extension": "mp4"},
+                    {"num": 2, "name": "Broken Movie (always 403)", "stream_type": "movie", "stream_id": 101, "stream_icon": "", "rating": "", "category_id": "10", "container_extension": "mp4"},
                 ])
+            if action == "get_series_categories":
+                return self._json([{"category_id": "20", "category_name": "Test Series", "parent_id": 0}])
+            if action == "get_series":
+                return self._json([{"num": 1, "name": "Test Show", "series_id": 200, "cover": "", "genre": "Drama", "rating": "8", "category_id": "20"}])
+            if action == "get_series_info":
+                eps = {"1": [{"id": "300", "episode_num": 1, "title": "Test Show - S01E01", "container_extension": "mp4", "info": {}},
+                             {"id": "301", "episode_num": 2, "title": "Test Show - S01E02", "container_extension": "mp4", "info": {}}],
+                       "2": [{"id": "302", "episode_num": 1, "title": "Test Show - S02E01", "container_extension": "mp4", "info": {}}]}
+                return self._json({"seasons": [], "info": {"name": "Test Show"}, "episodes": eps})
             return self._json([])
         if u.path == "/xmltv.php":
             body = xmltv()
@@ -138,12 +174,50 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(body); return
         if u.path.startswith("/live/"):
             return self._live()
+        if u.path.startswith("/movie/") or u.path.startswith("/series/"):
+            return self._vod(u.path)
+        if u.path == "/gh/latest" and UPDATE_DIR:
+            assets = [{"name": n, "browser_download_url": f"http://127.0.0.1:{PORT}/gh/files/{n}"} for n in sorted(os.listdir(UPDATE_DIR))]
+            return self._json({"tag_name": UPDATE_TAG, "html_url": "http://127.0.0.1/", "body": "mock release", "assets": assets})
+        if u.path.startswith("/gh/files/") and UPDATE_DIR:
+            p = os.path.join(UPDATE_DIR, os.path.basename(u.path))
+            if os.path.isfile(p):
+                self.send_response(200); self.send_header("Content-Length", str(os.path.getsize(p))); self.end_headers()
+                with open(p, "rb") as f:
+                    while b := f.read(1 << 20): self.wfile.write(b)
+                return
         self.send_response(404); self.end_headers()
+
+    def _vod(self, path):
+        sid = path.rsplit("/", 1)[-1].split(".")[0]
+        if sid == "101":
+            log(f"vod {sid}: 403 (broken title)"); self.send_response(403); self.end_headers(); return
+        if VOD_406[0] > 0:
+            VOD_406[0] -= 1; log(f"vod {sid}: 406 (refused, {VOD_406[0]} more)"); self.send_response(406); self.end_headers(); return
+        size = os.path.getsize(MP4); start, end = 0, size - 1
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            a, _, b = rng[6:].partition("-"); start = int(a or 0); end = int(b) if b else size - 1
+            self.send_response(206); self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "video/mp4"); self.send_header("Accept-Ranges", "bytes"); self.send_header("Content-Length", str(end - start + 1)); self.end_headers()
+        log(f"vod {sid}: {start}-{end}")
+        try:
+            with open(MP4, "rb") as f:
+                f.seek(start); left = end - start + 1
+                while left > 0 and (b := f.read(min(1 << 16, left))):
+                    self.wfile.write(b); left -= len(b)
+        except OSError:
+            pass
 
     def _live(self):
         CONN[0] += 1; cid = CONN[0]
+        sid = self.path.rsplit("/", 1)[-1].split(".")[0]
+        chaos = CHAOS if (BAD_STREAM is None or sid == BAD_STREAM) else []
+        gap = (3, 6) if (BAD_STREAM is not None and sid == BAD_STREAM) else (8, 20)
         self.send_response(200); self.send_header("Content-Type", "video/mp2t"); self.end_headers()
-        log(f"conn {cid}: open ({self.headers.get('User-Agent')})")
+        log(f"conn {cid}: open stream {sid} ({self.headers.get('User-Agent')})")
         try:
             if not BC.ok:
                 while True:
@@ -151,13 +225,13 @@ class H(BaseHTTPRequestHandler):
                         while chunk := f.read(188 * 64):
                             self.wfile.write(chunk); time.sleep(0.004)
             seq = BC.burst_start()
-            next_event = time.time() + random.uniform(8, 20)
+            next_event = time.time() + random.uniform(*gap)
             slow_until = 0
             while True:
                 now = time.time()
-                if CHAOS and now >= next_event:
-                    ev = random.choice(CHAOS)
-                    next_event = now + random.uniform(8, 20)
+                if chaos and now >= next_event:
+                    ev = random.choice(chaos)
+                    next_event = now + random.uniform(*gap)
                     if ev == "drop":
                         log(f"conn {cid}: CHAOS drop"); self.connection.shutdown(socket.SHUT_RDWR); return
                     if ev == "stall":
