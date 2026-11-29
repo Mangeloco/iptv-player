@@ -9,12 +9,12 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>IptvPlayer</AssemblyName>
     <RootNamespace>IptvPlayer</RootNamespace>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
     <Product>IPTV Player</Product>
     <Company>Mangeloco</Company>
     <Authors>Mangeloco</Authors>
     <Description>Lightweight Windows IPTV player for Xtream Codes lines</Description>
-    <Copyright>Â© 2026 Mangeloco</Copyright>
+    <Copyright>Ã‚Â© 2026 Mangeloco</Copyright>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <DebugType>none</DebugType>
   </PropertyGroup>
