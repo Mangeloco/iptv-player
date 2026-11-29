@@ -67,6 +67,21 @@ namespace IptvPlayer
         private bool _streamErrored;
         private int _reconnectAttempts;
 
+        // ---- resilience ----
+        private readonly StreamRelay _relay = new();
+        private RelaySession? _session;
+        private bool _directFallback;            // this channel isn't MPEG-TS (e.g. HLS) -> VLC talks to the provider itself
+        private bool _hasPlayed;                 // a frame/audio buffer was rendered since the last (re)start (VLC's "Playing" fires before its cache is filled)
+        private DateTime _lastProgressUtc;       // last time a video frame or audio buffer was rendered
+        private int _lastDisplayed, _lastAudioPlayed;
+        private DateTime? _bufferingSinceUtc;
+        private DateTime _mediaStartedUtc;       // last time VLC was (re)started; its cache refill is not a provider problem
+        private int _watchdogStrikes;
+        private int _channelRecoveries;          // seamless provider reconnects on sessions already replaced
+        private int _playerRestarts;             // times the watchdog had to restart VLC on this channel
+        private long _lastVodTimeMs, _vodLengthMs, _resumeAtMs;
+        private static readonly int[] BufferSteps = { 2000, 5000, 8000, 12000, 20000 };
+
         // ---- fullscreen ----
         private bool _isFullscreen;
         private WindowState _prevState;
@@ -88,6 +103,8 @@ namespace IptvPlayer
             VolumeSlider.Value = Math.Clamp(_settings.Volume, 0, 100);
             FsVolumeSlider.Value = VolumeSlider.Value;
             if (_settings.InfoPanelVisible) InfoPanel.Visibility = Visibility.Visible;
+            _settings.BufferMs = Math.Clamp(_settings.BufferMs <= 0 ? 5000 : _settings.BufferMs, 1000, 30000);
+            UpdateBufferButton();
 
             LoadSavedLinesIntoUi();
             PreviewKeyDown += MainWindow_PreviewKeyDown;
@@ -104,6 +121,7 @@ namespace IptvPlayer
                 _pingCts?.Cancel();
                 _statsTimer.Stop();
                 try { _mediaPlayer?.Stop(); } catch { }
+                _relay.Dispose();
                 _currentMedia?.Dispose();
                 _mediaPlayer?.Dispose();
                 _libVlc?.Dispose();
@@ -133,6 +151,7 @@ namespace IptvPlayer
                 ServerUrlBox.Text = p.ServerUrl;
                 UsernameBox.Text = p.Username;
                 PasswordBox.Password = ProfileStore.Decrypt(p.PasswordEncrypted);
+                BackupServersBox.Text = p.BackupServers ?? "";
             }
         }
 
@@ -166,13 +185,15 @@ namespace IptvPlayer
             LoginStatus.Foreground = (Brush)FindResource("TextMuted");
             LoginStatus.Text = "Connecting...";
 
-            var client = new XtreamClient(server, user, pass);
+            var backups = BackupServersBox.Text.Trim();
+            var client = new XtreamClient(server, user, pass, XtreamClient.ParseServerList(backups));
             try
             {
                 var (_, info) = await client.AuthenticateAsync();
                 _client = client;
+                Log.Write($"connected to {new Uri(client.BaseUrl).Authority} ({client.Servers.Count} server(s)) · {info}");
 
-                var profile = new SavedProfile { Name = $"{user}@{server}", ServerUrl = server, Username = user, PasswordEncrypted = ProfileStore.Encrypt(pass) };
+                var profile = new SavedProfile { Name = $"{user}@{server}", ServerUrl = server, Username = user, PasswordEncrypted = ProfileStore.Encrypt(pass), BackupServers = backups };
                 if (RememberCheck.IsChecked == true) ProfileStore.Upsert(profile);
                 var sameProfile = _settings.LastProfileKey == ProfileKey(profile);
                 _settings.LastProfileKey = ProfileKey(profile);
@@ -180,7 +201,7 @@ namespace IptvPlayer
 
                 LoginRoot.Visibility = Visibility.Collapsed;
                 BrowseRoot.Visibility = Visibility.Visible;
-                StatusText.Text = $"{new Uri(client.BaseUrl).Host} · {info}";
+                StatusText.Text = $"{new Uri(client.BaseUrl).Host} · {info}" + (client.Servers.Count > 1 ? $" · {client.Servers.Count - 1} backup server(s)" : "");
 
                 InitVlc();
                 StartPingLoop();
@@ -456,8 +477,10 @@ namespace IptvPlayer
         private void InitVlc()
         {
             if (_libVlc != null) return;
+            var sw = Stopwatch.StartNew();
             Core.Initialize();
             _libVlc = new LibVLC("--no-video-title-show", "--quiet");
+            Log.Write($"libvlc {_libVlc.Version} ready in {sw.ElapsedMilliseconds} ms");
             _mediaPlayer = new MediaPlayer(_libVlc) { EnableHardwareDecoding = true, Volume = (int)VolumeSlider.Value };
             VideoViewHost.MediaPlayer = _mediaPlayer;
 
@@ -465,39 +488,53 @@ namespace IptvPlayer
             {
                 _bufferCache = e.Cache;
                 _lastBufferEventUtc = DateTime.UtcNow;
-                BufferBadge.Visibility = e.Cache < 100 ? Visibility.Visible : Visibility.Collapsed;
-                BufferText.Text = $"Buffering {e.Cache:0}%";
+                if (e.Cache < 100)
+                {
+                    _bufferingSinceUtc ??= DateTime.UtcNow;
+                    BufferBadge.Visibility = Visibility.Visible;
+                    BufferText.Text = $"Buffering {e.Cache:0}%";
+                }
+                else _bufferingSinceUtc = null;
             });
             _mediaPlayer.Playing += (_, _) => Dispatcher.BeginInvoke(() =>
             {
                 _streamErrored = false;
                 _reconnectAttempts = 0;
+                _lastProgressUtc = DateTime.UtcNow;
                 BufferBadge.Visibility = Visibility.Collapsed;
                 IdlePlaceholder.Visibility = Visibility.Collapsed;
                 HealthBadge.Visibility = Visibility.Visible;
             });
-            _mediaPlayer.EncounteredError += (_, _) => Dispatcher.BeginInvoke(OnStreamDropped);
-            _mediaPlayer.EndReached += (_, _) => Dispatcher.BeginInvoke(OnStreamDropped);
+            // Error/end are taken from each Media's own StateChanged (see StartMedia), not from the player: a late
+            // "ended" from the channel we just left must not trigger a reconnect of the channel we just tuned to.
         }
 
-        private void OnStreamDropped()
+        private void OnStreamDropped(VLCState state)
         {
             if (_nowPlayingItem == null || _currentUrl == null) return;
+
             if (_nowPlayingItem.Kind != ItemKind.Live)
             {
-                SetHealth("Ended", "TextMuted");
-                return;
+                // VOD/series: a cut mid-film resumes where it stopped instead of ending the movie.
+                bool realEnd = state == VLCState.Ended && (_vodLengthMs <= 0 || _lastVodTimeMs >= _vodLengthMs - 20000);
+                if (realEnd || _reconnectAttempts >= 30)
+                {
+                    SetHealth(realEnd ? "Ended" : "Stream down", realEnd ? "TextMuted" : "Danger");
+                    return;
+                }
+                _resumeAtMs = Math.Max(0, _lastVodTimeMs - 3000);
+                Log.Write($"[{_nowPlayingItem.Name}] VOD cut ({state}) at {TimeSpan.FromMilliseconds(_lastVodTimeMs):hh\\:mm\\:ss}, resuming");
             }
+            else Log.Write($"[{_nowPlayingItem.Name}] player reported {state}{(_session != null ? $" (relay {_session.State})" : " (direct)")}");
+
+            // Never give up on live TV: a cafe screen has to come back by itself once the provider does.
             _streamErrored = true;
-            if (_reconnectAttempts >= 6)
-            {
-                SetHealth("Stream down", "Danger");
-                BufferBadge.Visibility = Visibility.Collapsed;
-                return;
-            }
             _reconnectAttempts++;
-            SetHealth($"Reconnecting ({_reconnectAttempts})", "Warn");
-            _reconnectTimer.Interval = TimeSpan.FromSeconds(Math.Min(2 * _reconnectAttempts, 8));
+            var wait = _reconnectAttempts <= 1 ? 0.3 : Math.Min(1.5 * _reconnectAttempts, 10);
+            if (_reconnectAttempts > 6) SetHealth($"Stream down · retrying ({_reconnectAttempts})", "Danger");
+            else SetHealth($"Reconnecting ({_reconnectAttempts})", "Warn");
+            _reconnectTimer.Stop();
+            _reconnectTimer.Interval = TimeSpan.FromSeconds(wait);
             _reconnectTimer.Start();
         }
 
@@ -513,8 +550,21 @@ namespace IptvPlayer
                 _playClock.Restart();
                 _lastLostPictures = 0;
                 _lostRecently = 0;
+                _directFallback = false;
+                _channelRecoveries = 0;
+                _playerRestarts = 0;
+                _watchdogStrikes = 0;
+                _lastVodTimeMs = 0;
+                _vodLengthMs = 0;
+                _resumeAtMs = 0;
+                Log.Write($"play [{item.Name}] ({item.Kind}) {Log.SafeUrl(url)}");
             }
+            _hasPlayed = false;
             _lastReadBytes = 0;
+            _lastDisplayed = 0;
+            _lastAudioPlayed = 0;
+            _bufferingSinceUtc = null;
+            _lastProgressUtc = DateTime.UtcNow;
             _streamErrored = false;
             _nowPlayingItem = item;
             _currentUrl = url;
@@ -523,15 +573,27 @@ namespace IptvPlayer
             HealthBadge.Visibility = Visibility.Visible;
             SetHealth("Connecting", "TextMuted");
 
-            var old = _currentMedia;
-            _currentMedia = new Media(_libVlc!, new Uri(url));
-            if (item.Kind == ItemKind.Live)
+            var mediaUrl = url;
+            bool viaRelay = item.Kind == ItemKind.Live && _settings.UseRelay && !_directFallback && _client != null;
+            if (viaRelay)
             {
-                _currentMedia.AddOption(":http-reconnect");
-                _currentMedia.AddOption(":network-caching=1500");
+                // A player-only retry re-attaches to the relay that still holds the provider connection.
+                if (!isRetry || _session == null || _session.IsStopped)
+                {
+                    if (_session != null) _channelRecoveries += _session.Recoveries;
+                    _session = _relay.Start(_client!.LiveStreamUrls(item.StreamId, item.Extension), item.Name, _settings.BufferMs);
+                    _session.NotTs += s => Dispatcher.BeginInvoke(() => OnRelayNotTs(s));
+                }
+                mediaUrl = _session.LocalUrl;
             }
-            _mediaPlayer!.Play(_currentMedia);
-            old?.Dispose();
+            else if (_session != null)
+            {
+                _channelRecoveries += _session.Recoveries;
+                _relay.Stop();
+                _session = null;
+            }
+
+            StartMedia(mediaUrl, item, viaRelay);
 
             if (_isFullscreen)
             {
@@ -541,10 +603,99 @@ namespace IptvPlayer
             _ = Dispatcher.BeginInvoke(SaveSettings, DispatcherPriority.Background);
         }
 
+        private void StartMedia(string mediaUrl, BrowseItem item, bool viaRelay)
+        {
+            var old = _currentMedia;
+            var media = new Media(_libVlc!, new Uri(mediaUrl));
+            media.AddOption($":network-caching={_settings.BufferMs}");
+            if (!viaRelay) media.AddOption(":http-reconnect");
+            if (item.Kind != ItemKind.Live && _resumeAtMs > 0) media.AddOption($":start-time={_resumeAtMs / 1000}");
+            media.StateChanged += (_, e) =>
+            {
+                if (e.State is VLCState.Error or VLCState.Ended)
+                    Dispatcher.BeginInvoke(() => { if (ReferenceEquals(media, _currentMedia)) OnStreamDropped(e.State); });
+            };
+            _currentMedia = media;
+            _mediaStartedUtc = DateTime.UtcNow;
+            _mediaPlayer!.Play(media);
+            old?.Dispose();
+        }
+
+        private void OnRelayNotTs(RelaySession s)
+        {
+            if (!ReferenceEquals(s, _session) || _nowPlayingItem == null || _currentUrl == null) return;
+            _reconnectTimer.Stop();
+            _directFallback = true;
+            _session = null;
+            PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true);
+        }
+
+        // Called every second from StatsTick for live channels: catches the cases where nothing errors but the
+        // picture simply stops (provider trickling data, VLC wedged on corrupt input).
+        private void LiveWatchdog(MediaStats st, VLCState state)
+        {
+            var now = DateTime.UtcNow;
+            if (st.DisplayedPictures != _lastDisplayed || st.PlayedAudioBuffers != _lastAudioPlayed)
+            {
+                _lastProgressUtc = now;
+                _watchdogStrikes = 0;
+                _hasPlayed = true;
+            }
+            _lastDisplayed = st.DisplayedPictures;
+            _lastAudioPlayed = st.PlayedAudioBuffers;
+            if (_streamErrored || state == VLCState.Paused || _nowPlayingItem == null || _currentUrl == null) return;
+
+            var frozen = (now - _lastProgressUtc).TotalSeconds;
+            var s = _session;
+            bool providerReconnecting = s is { State: UpstreamState.Recovering or UpstreamState.Connecting };
+
+            // Provider connected but delivering slower than real time: take a fresh connection before the buffer runs dry.
+            bool settling = (now - _mediaStartedUtc).TotalSeconds < _settings.BufferMs / 1000.0 + 5;
+            if (_hasPlayed && !settling && s is { State: UpstreamState.Streaming })
+            {
+                var starving = (_bufferingSinceUtc is { } b && (now - b).TotalSeconds > 3) || frozen > 4;
+                if (starving && s.RequestReconnect(frozen > 4 ? $"picture frozen {frozen:0} s while provider trickles data" : "player starving (provider slower than real time)"))
+                    Log.Write($"[{_nowPlayingItem.Name}] watchdog: asked relay for a fresh provider connection");
+            }
+
+            var limit = _hasPlayed ? 12 : 30;
+            if (frozen < limit || providerReconnecting) return;
+
+            _watchdogStrikes++;
+            _playerRestarts++;
+            _lastProgressUtc = now;
+            Log.Write($"[{_nowPlayingItem.Name}] watchdog: no picture/audio for {frozen:0} s, restarting {(_watchdogStrikes >= 2 || s == null ? "player + provider connection" : "player")} (strike {_watchdogStrikes})");
+            if (_watchdogStrikes >= 2 && s != null)
+            {
+                _channelRecoveries += s.Recoveries;
+                _relay.Stop();
+                _session = null;
+            }
+            PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true);
+        }
+
+        private void UpdateBufferButton() => BufferBtn.Content = $"Buffer {_settings.BufferMs / 1000.0:0.#} s";
+
+        private void Buffer_Click(object sender, RoutedEventArgs e)
+        {
+            var next = BufferSteps.FirstOrDefault(v => v > _settings.BufferMs);
+            _settings.BufferMs = next == 0 ? BufferSteps[0] : next;
+            UpdateBufferButton();
+            SettingsStore.Save(_settings);
+            // apply now; for live the relay keeps the provider connection so this costs no reconnect
+            if (_nowPlayingItem != null && _currentUrl != null)
+            {
+                if (_nowPlayingItem.Kind != ItemKind.Live && _mediaPlayer != null) _resumeAtMs = Math.Max(0, _mediaPlayer.Time);
+                PlayUrl(_currentUrl, _nowPlayingItem, isRetry: true);
+            }
+        }
+
         private void StopPlayback()
         {
             _reconnectTimer.Stop();
             try { _mediaPlayer?.Stop(); } catch { }
+            _relay.Stop();
+            _session = null;
             _nowPlayingItem = null;
             _currentUrl = null;
             _playClock.Reset();
@@ -670,9 +821,47 @@ namespace IptvPlayer
             }
             catch { }
 
-            // health verdict
             var state = _mediaPlayer.State;
+            var s = _session;
+
+            if (_nowPlayingItem.Kind == ItemKind.Live) LiveWatchdog(st, state);
+            else
+            {
+                var t = _mediaPlayer.Time;
+                if (t > 0 && state == VLCState.Playing) _lastVodTimeMs = t;
+                var len = _mediaPlayer.Length;
+                if (len > 0) _vodLengthMs = len;
+            }
+
+            // provider link + recoveries
+            if (_nowPlayingItem.Kind != ItemKind.Live) StatLink.Text = "Direct (VOD, resumes on cut)";
+            else if (s == null) StatLink.Text = _directFallback ? "Direct (not MPEG-TS)" : "Direct (relay off)";
+            else StatLink.Text = s.State switch
+            {
+                UpstreamState.Streaming => $"OK · {s.CurrentHost}",
+                UpstreamState.Recovering => $"Reconnecting {(DateTime.UtcNow - s.RecoveringSinceUtc).TotalSeconds:0}s · {s.CurrentHost}",
+                UpstreamState.Connecting => $"Connecting · {s.CurrentHost}",
+                _ => "Idle"
+            };
+            var seamless = _channelRecoveries + (s?.Recoveries ?? 0);
+            var lastIssue = s != null && s.LastIssue.Length > 0 ? $" · last {s.LastIssueAt:HH:mm} {s.LastIssue}" : "";
+            StatRecoveries.Text = _nowPlayingItem.Kind != ItemKind.Live ? "—"
+                : $"{seamless}" + (_playerRestarts > 0 ? $" · {_playerRestarts} restart{(_playerRestarts == 1 ? "" : "s")}" : "") + lastIssue;
+
+            // picture-frozen badge (live): tell the room what's happening instead of a silent freeze
+            var frozenFor = (DateTime.UtcNow - _lastProgressUtc).TotalSeconds;
+            bool recentBuffering = _bufferCache < 100 && (DateTime.UtcNow - _lastBufferEventUtc).TotalSeconds < 2;
+            if (_nowPlayingItem.Kind == ItemKind.Live && _hasPlayed && frozenFor > 2 && !recentBuffering)
+            {
+                BufferText.Text = s is { State: UpstreamState.Recovering } ? "Provider cut — reconnecting…" : "Waiting for provider…";
+                BufferBadge.Visibility = Visibility.Visible;
+            }
+            else if (!recentBuffering) BufferBadge.Visibility = Visibility.Collapsed;
+
+            // health verdict
             if (_streamErrored) { /* set by OnStreamDropped */ }
+            else if (s is { State: UpstreamState.Recovering })
+                SetHealth(frozenFor > 2 ? "Provider cut · reconnecting" : "Provider cut · buffer covering", "Warn");
             else if (_bufferCache < 100 && (DateTime.UtcNow - _lastBufferEventUtc).TotalSeconds < 2)
                 SetHealth($"Buffering {_bufferCache:0}%", "Warn");
             else if (state == VLCState.Playing && _lostRecently > 0)
@@ -699,7 +888,7 @@ namespace IptvPlayer
 
         private void ResetStatsUi()
         {
-            foreach (var tb in new[] { StatResolution, StatVideo, StatAudio, StatBitrate, StatHealth, StatFrames, StatDemux, StatAvgBitrate, StatElapsed })
+            foreach (var tb in new[] { StatResolution, StatVideo, StatAudio, StatBitrate, StatHealth, StatFrames, StatDemux, StatAvgBitrate, StatElapsed, StatLink, StatRecoveries })
                 tb.Text = "—";
             StatHealth.Foreground = (Brush)FindResource("Text");
         }

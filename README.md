@@ -30,10 +30,52 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 - Full program guide (EPG): downloads the provider's XMLTV guide once per session and shows now/next + progress bar per channel in the list, plus a "Now/Next" bar above the player
 - True fullscreen: video only. Move the mouse for a control bar (channel/programme, prev/next, mute, volume, live stats, **Exit fullscreen**); it and the cursor hide after 3 s idle. Double-click video, F11 or F toggles; Esc exits. Keys are captured with a low-level keyboard hook so they work even when the video surface has focus. Mouse wheel over the video = volume.
 - Stream info panel (I key / info button): resolution + HD/FHD/4K tag, video codec + fps, audio codec/channels/rate, live stream bitrate, PC-wide download rate, data used this session, stream health, frames shown/dropped, demux errors, server TCP latency, average bitrate, watch time
-- Auto-reconnect when a live stream drops (up to 6 attempts, backing off)
+- **Cut-proof live TV (v2.2)** — see "How provider cuts are handled" below
+- VOD / series resume at the same position if the connection drops mid-film
 - Remembers volume, info-panel state, last tab/category/channel and resumes it on next launch
 - Series: season/episode picker
 - Keyboard: Up/Down or PgUp/PgDn = zap (fullscreen), Enter = play selected, M = mute, I = info, F/F11 = fullscreen, Esc = exit fullscreen
+
+## How provider cuts are handled
+
+When an IPTV provider is overloaded (big match, Friday night) its streams stall, trickle or drop the connection.
+Players that hand the URL straight to VLC then freeze or go black and restart from scratch. This player puts a small
+**local relay** (`Services/StreamRelay.cs`) between VLC and the provider for live MPEG-TS channels:
+
+- VLC plays `http://127.0.0.1:<port>/...` and never sees the provider directly, so it never sees an error.
+- The relay detects trouble itself: no bytes for 3 s (**stall**), connection closed (**drop**), or the stream's own
+  clock (PCR) arriving slower than real time (**slow delivery**: ~2 s behind = reconnect *before* the picture freezes).
+- It reconnects immediately (first retry is instant, then backs off), always to the original URL so the provider's
+  load balancer can pick a less busy edge; after repeated failures it rotates to the **backup servers** of the line.
+- The new connection is **stitched** onto the old one: cut on a 188-byte TS packet boundary, wait for the next video
+  keyframe, and shift PCR/PTS/DTS so the timeline continues where it left off. VLC keeps playing from its buffer; the
+  viewer sees a small jump in content instead of a freeze.
+- A watchdog restarts the player if the picture is frozen 12 s while the provider is fine, and never gives up on a
+  live channel (retries forever with backoff, so the TV comes back by itself once the provider does).
+- Only one provider connection exists at a time (old socket closed before the new one opens) — lines with
+  `max_connections = 1` don't get "max connections reached".
+- Non-TS channels (HLS playlists) are detected and handed to VLC directly.
+
+**Buffer button** (bottom bar): 2 / 5 / 8 / 12 / 20 s of video kept in reserve. Default 5 s. Bigger rides out longer
+outages but makes channel changes slower. Changing it on a live channel doesn't reconnect to the provider.
+
+**Backup servers** (login screen, optional): other URLs/DNS the provider gave for the same line, comma separated. Used
+at login if the main server doesn't answer, and by live playback after repeated cuts.
+
+**Info panel** (I): *Provider link* shows the relay state and host, *Cuts survived* counts seamless recoveries on the
+current channel with the time and reason of the last one.
+
+**Log**: `%AppData%\IptvPlayer\logs\yyyy-MM-dd.log` (kept 14 days) records every cut, its reason and how long recovery
+took — useful to show the provider when their service is bad. Credentials are never written to it.
+
+To bypass the relay (diagnostics), set `"UseRelay": false` in `%AppData%\IptvPlayer\settings.json`.
+
+Measured with the chaos mock (a drop / 6 s stall / 40 %-speed slowdown every 8-20 s, i.e. 13-15 cuts in 3 minutes):
+
+| | frozen seconds (of 180) | dropped frames | full restarts |
+|---|---|---|---|
+| v2.1 (VLC direct) | 57 | yes | 3 black-screen reconnects |
+| v2.2 (relay) | 6 | 0 | 0 — every cut absorbed |
 
 ## Requirements
 
@@ -41,7 +83,13 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 
 ## Testing without a real line
 
-`test/mock_xtream.py` is a tiny fake Xtream panel (categories, 3 channels, XMLTV guide, a looping test stream from `test/test.ts`). `test/drive_ui.ps1` seeds a saved line for it, launches the app, connects through UI Automation, reads the stats panel and verifies fullscreen covers the screen.
+`test/mock_xtream.py` is a tiny fake Xtream panel (categories, 3 channels, XMLTV guide). Live streams come from one real-time ffmpeg encoder broadcast to all clients (new connections join at the live point with a 2 s burst, like a real panel); without ffmpeg it loops `test/test.ts`. `--chaos drop,stall,slow [--seed N]` emulates an overloaded provider.
+
+- `test/drive_ui.ps1` — seeds a saved line, connects via UI Automation, reads the stats panel, checks fullscreen.
+- `test/soak.ps1 -Seconds 180 -Relay 1 -BufferMs 5000` — plays a channel and samples the frame counter every second; reports frozen seconds + the app log. Run the mock with `--chaos` first; `-Relay 0` gives the old direct-VLC behaviour for comparison.
+- `test/zap_test.ps1` — channel switching, buffer change re-attach, stop.
+
+UI Automation needs a real desktop session: from a service/session 0 shell, launch the scripts through an interactive scheduled task (`New-ScheduledTaskPrincipal -LogonType Interactive`). On a locked desktop SendKeys is denied; `zap_test.ps1` posts WM_KEYDOWN instead.
 
 ## Tech
 

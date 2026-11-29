@@ -14,6 +14,12 @@ namespace IptvPlayer.Services
         public string LastCategoryId { get; set; } = "";
         public string LastStreamId { get; set; } = "";
         public string LastProfileKey { get; set; } = "";
+
+        /// <summary>VLC network cache for live/VOD in ms. Bigger = rides out longer provider hiccups, slower zapping.</summary>
+        public int BufferMs { get; set; } = 5000;
+
+        /// <summary>Play live channels through the local cut-proof relay (recommended). false = VLC talks to the provider directly.</summary>
+        public bool UseRelay { get; set; } = true;
     }
 
     public static class SettingsStore

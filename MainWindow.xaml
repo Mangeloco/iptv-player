@@ -229,20 +229,23 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <Button Grid.Column="0" x:Name="StopBtn" Content="&#xE71A;" Style="{StaticResource IconBtn}" Click="Stop_Click" ToolTip="Stop"/>
                             <Button Grid.Column="1" x:Name="MuteBtn" Content="&#xE767;" Style="{StaticResource IconBtn}" Click="Mute_Click" ToolTip="Mute (M)"/>
                             <Slider Grid.Column="2" x:Name="VolumeSlider" Width="140" Minimum="0" Maximum="100" Value="80" VerticalAlignment="Center" Margin="4,0,8,0" ValueChanged="VolumeSlider_ValueChanged"/>
                             <TextBlock Grid.Column="3" x:Name="VolumeText" Text="80%" Foreground="{StaticResource TextMuted}" FontSize="11.5" VerticalAlignment="Center" Width="34"/>
                             <TextBlock Grid.Column="4" x:Name="ClockText" Foreground="{StaticResource TextMuted}" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-                            <Button Grid.Column="5" x:Name="InfoBtn" Content="&#xE946;" Style="{StaticResource IconBtn}" Click="Info_Click" ToolTip="Stream info (I)"/>
-                            <Button Grid.Column="6" x:Name="FullscreenBtn" Content="&#xE740;" Style="{StaticResource IconBtn}" Click="Fullscreen_Click" ToolTip="Fullscreen (F11 / double-click video)"/>
+                            <Button Grid.Column="5" x:Name="BufferBtn" Content="Buffer 5 s" Style="{StaticResource FlatBtn}" Click="Buffer_Click" Padding="10,5" Margin="0,0,6,0" FontSize="11.5"
+                                    ToolTip="How much video is kept in reserve to ride out provider cuts. Click to cycle 2 / 5 / 8 / 12 / 20 s. Bigger = fewer freezes, slower channel changes."/>
+                            <Button Grid.Column="6" x:Name="InfoBtn" Content="&#xE946;" Style="{StaticResource IconBtn}" Click="Info_Click" ToolTip="Stream info (I)"/>
+                            <Button Grid.Column="7" x:Name="FullscreenBtn" Content="&#xE740;" Style="{StaticResource IconBtn}" Click="Fullscreen_Click" ToolTip="Fullscreen (F11 / double-click video)"/>
                         </Grid>
                     </Border>
 
                     <!-- Stream info panel -->
                     <Border x:Name="InfoPanel" Grid.Row="3" Background="{StaticResource PanelAlt}" BorderBrush="{StaticResource Border}" BorderThickness="0,1,0,0" Visibility="Collapsed">
-                        <UniformGrid Columns="6" Rows="2">
+                        <UniformGrid Columns="7" Rows="2">
                             <StackPanel Style="{StaticResource StatCell}">
                                 <TextBlock Text="RESOLUTION" Style="{StaticResource StatLabel}"/>
                                 <TextBlock x:Name="StatResolution" Text="—" Style="{StaticResource StatValue}"/>
@@ -266,6 +269,10 @@
                             <StackPanel Style="{StaticResource StatCell}">
                                 <TextBlock Text="DATA USED THIS SESSION" Style="{StaticResource StatLabel}"/>
                                 <TextBlock x:Name="StatData" Text="0 MB" Style="{StaticResource StatValue}"/>
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource StatCell}">
+                                <TextBlock Text="PROVIDER LINK" Style="{StaticResource StatLabel}"/>
+                                <TextBlock x:Name="StatLink" Text="—" Style="{StaticResource StatValue}"/>
                             </StackPanel>
 
                             <StackPanel Style="{StaticResource StatCell}">
@@ -291,6 +298,10 @@
                             <StackPanel Style="{StaticResource StatCell}">
                                 <TextBlock Text="WATCHING FOR" Style="{StaticResource StatLabel}"/>
                                 <TextBlock x:Name="StatElapsed" Text="—" Style="{StaticResource StatValue}"/>
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource StatCell}">
+                                <TextBlock Text="CUTS SURVIVED (THIS CHANNEL)" Style="{StaticResource StatLabel}"/>
+                                <TextBlock x:Name="StatRecoveries" Text="—" Style="{StaticResource StatValue}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                             </StackPanel>
                         </UniformGrid>
                     </Border>
@@ -340,6 +351,10 @@
 
                     <TextBlock Text="PASSWORD" Style="{StaticResource StatLabel}" Margin="2,0,0,5"/>
                     <PasswordBox x:Name="PasswordBox" Margin="0,0,0,12" KeyDown="PasswordBox_KeyDown"/>
+
+                    <TextBlock Text="BACKUP SERVERS (OPTIONAL)" Style="{StaticResource StatLabel}" Margin="2,0,0,5"/>
+                    <TextBox x:Name="BackupServersBox" Margin="0,0,0,12"
+                             ToolTip="Other URLs / DNS your provider gave for the same line, separated by commas. If the main server keeps cutting, live TV switches to these automatically."/>
 
                     <CheckBox x:Name="RememberCheck" Content="Remember this line (password encrypted with Windows DPAPI)" IsChecked="True" Margin="2,0,0,18"/>
 

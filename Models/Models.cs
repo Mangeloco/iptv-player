@@ -126,5 +126,7 @@ namespace IptvPlayer.Models
         public string ServerUrl { get; set; } = "";
         public string Username { get; set; } = "";
         public string PasswordEncrypted { get; set; } = "";
+        /// <summary>Other DNS/URLs the provider gave for the same line (free text, comma/newline separated).</summary>
+        public string BackupServers { get; set; } = "";
     }
 }
