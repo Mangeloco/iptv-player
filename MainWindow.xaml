@@ -110,7 +110,15 @@
                 <!-- Categories -->
                 <Border Grid.Column="0" Background="{StaticResource Panel}">
                     <DockPanel>
-                        <TextBlock Text="CATEGORIES" DockPanel.Dock="Top" Style="{StaticResource StatLabel}" Margin="16,14,12,8"/>
+                        <TextBlock x:Name="CategoryHeader" Text="CATEGORIES" DockPanel.Dock="Top" Style="{StaticResource StatLabel}" Margin="16,14,12,6"/>
+                        <Grid DockPanel.Dock="Top" Margin="10,0,10,6">
+                            <TextBox x:Name="CategorySearchBox" TextChanged="CategorySearchBox_TextChanged" KeyDown="CategorySearchBox_KeyDown" Padding="32,7,10,7"
+                                     ToolTip="Filter categories (several words in any order; Enter opens the first match)"/>
+                            <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" Foreground="{StaticResource TextMuted}" FontSize="13"
+                                       VerticalAlignment="Center" Margin="11,0,0,0" IsHitTestVisible="False"/>
+                            <TextBlock Text="Search categories" Foreground="{StaticResource TextMuted}" FontSize="13" VerticalAlignment="Center" Margin="33,0,0,0" IsHitTestVisible="False"
+                                       Visibility="{Binding Text, ElementName=CategorySearchBox, Converter={StaticResource EmptyToVisible}}"/>
+                        </Grid>
                         <ListBox x:Name="CategoryList" SelectionChanged="CategoryList_SelectionChanged" Margin="0,0,0,6">
                             <ListBox.ItemTemplate>
                                 <DataTemplate>

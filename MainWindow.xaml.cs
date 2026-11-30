@@ -320,7 +320,9 @@ namespace IptvPlayer
                 ItemKind.Vod => await _client.GetVodCategoriesAsync(),
                 _ => await _client.GetSeriesCategoriesAsync()
             };
+            CategorySearchBox.Text = "";          // a filter typed on another tab would hide everything here
             CategoryList.ItemsSource = _categories;
+            ApplyCategoryFilter();
             _allItems.Clear();
             _displayed.Clear();
             ListHint.Text = "";
@@ -360,7 +362,7 @@ namespace IptvPlayer
             _allItems = items;
             ApplyFilter();
             if (tabAtRequest == ItemKind.Live) RefreshDisplayedEpgLabels();
-            ListHint.Text = $"{_allItems.Count} {(tabAtRequest == ItemKind.Live ? "channels" : tabAtRequest == ItemKind.Vod ? "movies" : "series")}";
+            UpdateListHint();
 
             if (_restorePending && tabAtRequest == ItemKind.Live)
             {
@@ -379,15 +381,53 @@ namespace IptvPlayer
 
         private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
 
+        /// <summary>Every word of the query must appear (any order), ignoring case and accents: "bein 4k", "theatre".</summary>
+        private static bool SearchMatches(string text, string query)
+        {
+            var ci = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
+            const System.Globalization.CompareOptions opts = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
+            foreach (var word in query.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                if (ci.IndexOf(text ?? "", word, opts) < 0) return false;
+            return true;
+        }
+
+        private void CategorySearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyCategoryFilter();
+
+        private void ApplyCategoryFilter()
+        {
+            if (CategoryList.ItemsSource == null) { CategoryHeader.Text = "CATEGORIES"; return; }
+            var q = CategorySearchBox.Text?.Trim() ?? "";
+            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(CategoryList.ItemsSource);
+            // filtering only hides rows: the selected category (and its channel list) stays as it is
+            view.Filter = q.Length == 0 ? null : o => o is Category c && SearchMatches(c.CategoryName, q);
+            CategoryHeader.Text = q.Length == 0 ? "CATEGORIES" : $"CATEGORIES  ·  {view.Cast<object>().Count()} of {_categories.Count}";
+        }
+
+        private void CategorySearchBox_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter) return;
+            var first = System.Windows.Data.CollectionViewSource.GetDefaultView(CategoryList.ItemsSource)?.Cast<object>().FirstOrDefault();
+            if (first != null) { CategoryList.SelectedItem = first; CategoryList.ScrollIntoView(first); }
+            e.Handled = true;
+        }
+
         private void ApplyFilter()
         {
             var q = SearchBox.Text?.Trim() ?? "";
             _displayed.Clear();
             IEnumerable<BrowseItem> src = _allItems;
             if (!string.IsNullOrEmpty(q))
-                src = src.Where(i => i.Name.Contains(q, StringComparison.OrdinalIgnoreCase));
+                src = src.Where(i => SearchMatches(i.Name, q));
             foreach (var item in src) _displayed.Add(item);
             if (_currentTab == ItemKind.Live) RefreshDisplayedEpgLabels();
+            if (_allItems.Count > 0) UpdateListHint();
+        }
+
+        private void UpdateListHint()
+        {
+            var noun = _currentTab == ItemKind.Live ? "channels" : _currentTab == ItemKind.Vod ? "movies" : "series";
+            var searching = !string.IsNullOrWhiteSpace(SearchBox.Text);
+            ListHint.Text = searching ? $"{_displayed.Count} of {_allItems.Count} {noun}" : $"{_allItems.Count} {noun}";
         }
 
         // ===================== EPG =====================
@@ -484,7 +524,7 @@ namespace IptvPlayer
             if (_client == null) return;
             ListHint.Text = $"Loading episodes...";
             var info = await _client.GetSeriesInfoAsync(series.SeriesId);
-            ListHint.Text = $"{_allItems.Count} series";
+            UpdateListHint();
             if (info?.Episodes == null || info.Episodes.Count == 0)
             {
                 StatusText.Text = "No episode data returned for this series.";

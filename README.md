@@ -27,6 +27,7 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 ## Features
 
 - Live TV, Movies, Series tabs with categories, channel logos, instant search
+- **Search in categories and in the list (v2.5)**: several words in any order, case and accents ignored (`bein 4k`, `theatre` finds "THÉÂTRE"); the category header shows "12 of 179" while filtering, the list "10 of 171 channels"; Enter in the category search opens the first match; the category filter clears when you switch Live / Movies / Series
 - Full program guide (EPG): downloads the provider's XMLTV guide once per session and shows now/next + progress bar per channel in the list, plus a "Now/Next" bar above the player
 - True fullscreen: video only. Move the mouse for a control bar (channel/programme, prev/next, mute, volume, live stats, **Exit fullscreen**); it and the cursor hide after 3 s idle. Double-click video, F11 or F toggles; Esc exits. Keys are captured with a low-level keyboard hook so they work even when the video surface has focus. Mouse wheel over the video = volume.
 - Stream info panel (I key / info button): resolution + HD/FHD/4K tag, video codec + fps, audio codec/channels/rate, live stream bitrate, PC-wide download rate, data used this session, stream health, frames shown/dropped, demux errors, server TCP latency, average bitrate, watch time
@@ -138,6 +139,7 @@ after the app exits. **Requires the GitHub repo to be public** (anonymous client
 - `test/vod_test.ps1 [-ServerMatch <part of your server URL>] [-LiveCategoryId 51 -LiveStreamId 7866]` — plays the first movie and the first series episode through the picker (optionally after a live channel); `-MovieIndex 1` on the mock = the always-403 title.
 - `test/feed_test.ps1 -CategoryId 3 -StreamId 11 -Switches 3` — presses the Feed button and checks the picture never restarts. Mock: `--bad-stream 11 --chaos drop,stall` + `soak.ps1 -CategoryId 3 -StreamId 11` tests the automatic switch.
 - `test/seek_test.ps1 [-Series] [-LiveCategoryId 51 -LiveStreamId 7866]` — jumps to the middle / 90 % / start, pause/resume, arrow keys; checks the real playback position after each step and that the bar is hidden on live TV.
+- `test/search_test.ps1 -ServerMatch <server>` — category + channel search (browse only, safe on a 1-connection line).
 - `test/update_test.ps1 -Mode installed|portable` — installs/unpacks an old build, updates it through the UI from the mock's fake GitHub feed (`--update-dir`, `--update-tag`), verifies the new version relaunched and reconnected.
 
 The mock also serves movies (`--vod-406-first N` refuses the first N requests like an overloaded panel), a series with two seasons, and channels with `[BK]`/`[BK1]` copies. Run with care on a real 1-connection line: anything you play there kicks off whoever is watching.
