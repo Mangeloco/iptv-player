@@ -36,7 +36,8 @@ Check "Remember this line" to save it (password encrypted with Windows DPAPI, ti
 - Movies / series: a refused or dropped request is reopened and resumed instead of showing "Ended"; titles the provider won't serve and a busy line get a clear message
 - Remembers volume, info-panel state, last tab/category/channel and resumes it on next launch
 - Series: season/episode picker
-- Keyboard: Up/Down or PgUp/PgDn = zap (fullscreen), Enter = play selected, M = mute, I = info, F/F11 = fullscreen, Esc = exit fullscreen
+- **Scrub bar for movies and episodes (v2.4)**: elapsed / total time, click or drag anywhere to jump, play/pause button; also in the fullscreen control bar (stays up while paused). Hidden for live TV. Seeking uses HTTP range requests, which MegaOTT supports (tested on a 1 h 47 min movie and a 52 min episode)
+- Keyboard: Up/Down or PgUp/PgDn = zap (fullscreen), Enter = play selected, M = mute, I = info, F/F11 = fullscreen, Esc = exit fullscreen; movies/episodes: Space = pause/play, Left/Right = 10 s back/forward
 
 ## How provider cuts are handled
 
@@ -136,6 +137,7 @@ after the app exits. **Requires the GitHub repo to be public** (anonymous client
 - `test/zap_test.ps1` — channel switching, buffer change re-attach, stop.
 - `test/vod_test.ps1 [-ServerMatch <part of your server URL>] [-LiveCategoryId 51 -LiveStreamId 7866]` — plays the first movie and the first series episode through the picker (optionally after a live channel); `-MovieIndex 1` on the mock = the always-403 title.
 - `test/feed_test.ps1 -CategoryId 3 -StreamId 11 -Switches 3` — presses the Feed button and checks the picture never restarts. Mock: `--bad-stream 11 --chaos drop,stall` + `soak.ps1 -CategoryId 3 -StreamId 11` tests the automatic switch.
+- `test/seek_test.ps1 [-Series] [-LiveCategoryId 51 -LiveStreamId 7866]` — jumps to the middle / 90 % / start, pause/resume, arrow keys; checks the real playback position after each step and that the bar is hidden on live TV.
 - `test/update_test.ps1 -Mode installed|portable` — installs/unpacks an old build, updates it through the UI from the mock's fake GitHub feed (`--update-dir`, `--update-tag`), verifies the new version relaunched and reconnected.
 
 The mock also serves movies (`--vod-406-first N` refuses the first N requests like an overloaded panel), a series with two seasons, and channels with `[BK]`/`[BK1]` copies. Run with care on a real 1-connection line: anything you play there kicks off whoever is watching.

@@ -78,6 +78,12 @@ off-the-shelf player was expensive, buggy or laggy.
   drained > 2 s over 10 s. The old fixed rules fired every ~20 s on MegaOTT (chunky delivery at the live edge).
 - Mock: `--burst 20` reproduces the resend. The frame-count soak can't see replays; read the rejoin log lines.
 
+## v2.4 (2026-11-30): scrub bar
+- `SeekPanel` (bottom bar) + `FsSeekPanel` (fullscreen) shown only for VOD/series (`IsVodPlaying`), refreshed by
+  `UpdateSeekUi` from StatsTick (1 s). Seek = `_mediaPlayer.Time = ms` (VLC issues Range requests; MegaOTT token URLs
+  allow it). A jump also moves `_lastVodTimeMs`/`_vodProgressAnchorMs` so a cut right after resumes at the new spot.
+  Keys Space / Left / Right only while a movie/episode plays. WPF Grid has no UIA peer: tests probe `PlayPauseBtn`.
+
 ## User data / secrets
 - Saved lines: `%AppData%\IptvPlayer\profiles.json` (password DPAPI-encrypted, CurrentUser scope). Settings: `%AppData%\IptvPlayer\settings.json`.
 - Never commit profiles/settings json, test media, screenshots, `publish/`, or `*.zip` (Loco keeps a ~90 MB `publish.zip` in the folder). `.gitignore` already covers these.

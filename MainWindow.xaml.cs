@@ -94,6 +94,10 @@ namespace IptvPlayer
         private readonly bool _afterUpdate = Environment.GetCommandLineArgs().Any(a => a.Equals("--after-update", StringComparison.OrdinalIgnoreCase));
         private sealed record LiveRef(string Id, string Name, string Ext);
 
+        // ---- scrub bar (movies / episodes) ----
+        private bool _seekDragging, _seekUpdating;
+        private DateTime _lastSeekUtc = DateTime.MinValue;
+
         // ---- fullscreen ----
         private bool _isFullscreen;
         private WindowState _prevState;
@@ -954,6 +958,88 @@ namespace IptvPlayer
             finally { _updateBusy = false; }
         }
 
+        // ---------- scrub bar ----------
+        private bool IsVodPlaying => _nowPlayingItem is { Kind: not ItemKind.Live } && _mediaPlayer != null && _currentUrl != null;
+
+        private void UpdateSeekUi()
+        {
+            var vis = IsVodPlaying ? Visibility.Visible : Visibility.Collapsed;
+            if (SeekPanel.Visibility != vis) { SeekPanel.Visibility = vis; FsSeekPanel.Visibility = vis; }
+            if (!IsVodPlaying) return;
+            long len = _mediaPlayer!.Length, time = _mediaPlayer.Time;
+            bool seekable = len > 0 && _mediaPlayer.IsSeekable;
+            SeekSlider.IsEnabled = FsSeekSlider.IsEnabled = seekable;
+            _seekUpdating = true;
+            try
+            {
+                if (len > 0 && Math.Abs(SeekSlider.Maximum - len / 1000.0) > 0.5) { SeekSlider.Maximum = FsSeekSlider.Maximum = len / 1000.0; }
+                // don't fight the user: no updates while dragging or right after a jump (VLC reports the old time briefly)
+                if (!_seekDragging && (DateTime.UtcNow - _lastSeekUtc).TotalSeconds > 1.5 && time >= 0)
+                    SeekSlider.Value = FsSeekSlider.Value = time / 1000.0;
+            }
+            finally { _seekUpdating = false; }
+            var shown = _seekDragging ? (long)(SeekSlider.Value * 1000) : Math.Max(0, time);
+            TimeText.Text = FsTimeText.Text = FormatClock(shown);
+            DurationText.Text = FsDurationText.Text = len > 0 ? FormatClock(len) : "--:--";
+            var glyph = _mediaPlayer.State == VLCState.Paused ? "\uE768" : "\uE769";
+            if (!Equals(PlayPauseBtn.Content, glyph)) { PlayPauseBtn.Content = glyph; FsPlayPauseBtn.Content = glyph; }
+        }
+
+        private static string FormatClock(long ms)
+        {
+            var t = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+            return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
+        }
+
+        private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_seekUpdating) return;
+            var s = (Slider)sender;
+            if (_seekDragging) { TimeText.Text = FsTimeText.Text = FormatClock((long)(s.Value * 1000)); return; }
+            SeekTo(s.Value);   // a click on the track (IsMoveToPointEnabled) or keyboard on the slider
+        }
+
+        private void SeekSlider_DragStarted(object sender, System.Windows.Controls.Primitives.DragStartedEventArgs e) => _seekDragging = true;
+
+        private void SeekSlider_DragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e)
+        {
+            _seekDragging = false;
+            SeekTo(((Slider)sender).Value);
+        }
+
+        private void SeekTo(double seconds)
+        {
+            if (!IsVodPlaying) return;
+            long len = _mediaPlayer!.Length;
+            if (len <= 0 || !_mediaPlayer.IsSeekable) return;
+            long ms = (long)Math.Clamp(seconds * 1000, 0, Math.Max(0, len - 2000));
+            _mediaPlayer.Time = ms;
+            _lastSeekUtc = DateTime.UtcNow;
+            _lastVodTimeMs = ms;            // a cut right after a jump resumes here, not at the old position
+            _vodProgressAnchorMs = ms;
+            _seekUpdating = true;
+            try { SeekSlider.Value = FsSeekSlider.Value = ms / 1000.0; } finally { _seekUpdating = false; }
+            TimeText.Text = FsTimeText.Text = FormatClock(ms);
+            Log.Write($"[{_nowPlayingItem!.Name}] seek to {FormatClock(ms)} of {FormatClock(len)}");
+            if (_isFullscreen) ShowFsControls();
+        }
+
+        private void SeekBy(int deltaSeconds)
+        {
+            if (!IsVodPlaying) return;
+            var from = (DateTime.UtcNow - _lastSeekUtc).TotalSeconds < 1.5 ? SeekSlider.Value : _mediaPlayer!.Time / 1000.0;
+            SeekTo(from + deltaSeconds);
+        }
+
+        private void PlayPause_Click(object sender, RoutedEventArgs e)
+        {
+            if (!IsVodPlaying) return;
+            bool wasPaused = _mediaPlayer!.State == VLCState.Paused;
+            _mediaPlayer.Pause();   // toggles
+            Log.Write($"[{_nowPlayingItem!.Name}] {(wasPaused ? "resume" : "pause")} at {FormatClock(_mediaPlayer.Time)}");
+            if (_isFullscreen) ShowFsControls();
+        }
+
         private void UpdateBufferButton() => BufferBtn.Content = $"Buffer {_settings.BufferMs / 1000.0:0.#} s";
 
         private void Buffer_Click(object sender, RoutedEventArgs e)
@@ -984,6 +1070,8 @@ namespace IptvPlayer
             NowPlayingProgram.Text = "Pick a channel and double-click it (or press Enter)";
             HealthBadge.Visibility = Visibility.Collapsed;
             BufferBadge.Visibility = Visibility.Collapsed;
+            SeekPanel.Visibility = Visibility.Collapsed;
+            FsSeekPanel.Visibility = Visibility.Collapsed;
             IdlePlaceholder.Visibility = Visibility.Visible;
             ResetStatsUi();
         }
@@ -1113,6 +1201,8 @@ namespace IptvPlayer
                 var len = _mediaPlayer.Length;
                 if (len > 0) _vodLengthMs = len;
             }
+
+            UpdateSeekUi();
 
             // provider link + recoveries
             if (_nowPlayingItem.Kind != ItemKind.Live) StatLink.Text = "Direct (VOD, resumes on cut)";
@@ -1291,6 +1381,7 @@ namespace IptvPlayer
         {
             if (!_isFullscreen) { _fsHideTimer.Stop(); return; }
             if (FsControls.IsMouseOver) return; // keep while the pointer rests on the bar; timer keeps ticking
+            if (IsVodPlaying && _mediaPlayer!.State == VLCState.Paused) return; // paused film: keep the controls up
             _fsHideTimer.Stop();
             FsControls.Visibility = Visibility.Collapsed;
             Mouse.OverrideCursor = Cursors.None;
@@ -1341,6 +1432,7 @@ namespace IptvPlayer
             Key.F11 or Key.F or Key.M => true,
             Key.I => !_isFullscreen,
             Key.Up or Key.Down or Key.PageUp or Key.PageDown => _isFullscreen,
+            Key.Space or Key.Left or Key.Right => IsVodPlaying,
             _ => false
         };
 
@@ -1356,6 +1448,9 @@ namespace IptvPlayer
                 case Key.I when !_isFullscreen: Info_Click(this, new RoutedEventArgs()); return true;
                 case Key.Up or Key.PageUp when _isFullscreen: ZapChannel(-1); return true;
                 case Key.Down or Key.PageDown when _isFullscreen: ZapChannel(+1); return true;
+                case Key.Space when IsVodPlaying: PlayPause_Click(this, new RoutedEventArgs()); return true;
+                case Key.Left when IsVodPlaying: SeekBy(-10); return true;
+                case Key.Right when IsVodPlaying: SeekBy(+10); return true;
                 default: return false;
             }
         }
