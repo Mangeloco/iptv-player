@@ -50,7 +50,7 @@ for ($s = 0; $s -lt $Seconds; $s++) {
   if ($prev -ge 0 -and $shown -le $prev -and $shown -ge 0) { $frozen++; $run++; if ($run -gt $longest) { $longest = $run } } else { $run = 0 }
   # a restart resets the counter to 0: treat a drop as "not frozen" only if it moves again next second
   $prev = $shown
-  if ($s % 15 -eq 14) { "[{0,3}s] health='{1}' link='{2}' cuts='{3}' frames={4} feed='{5}'" -f ($s+1), (Txt "HealthText"), (Txt "StatLink"), (Txt "StatRecoveries"), $txt, $(if ($fb = Find "FeedBtn") { $fb.Current.Name } else { "" }) }
+  if ($s % 15 -eq 14) { "[{0,3}s] health='{1}' link='{2}' cuts='{3}' frames={4} feed='{5}'" -f ($s+1), (Txt "HealthText"), (Txt "StatLink"), (Txt "StatRecoveries"), $txt, $(if ($fb = Find "FeedBtn") { $fb.Current.Name } else { "" }), (Txt "StatResolution"), (Txt "StatVideo") }
 }
 ""
 "RESULT relay=$Relay buffer=${BufferMs}ms: frozen $frozen of $Seconds s, longest freeze $longest s"

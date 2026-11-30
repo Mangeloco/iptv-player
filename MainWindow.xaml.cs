@@ -87,6 +87,7 @@ namespace IptvPlayer
         private int _playGen;                            // bumps on every play/stop: stale async continuations bail out
         private int _vodFailStreak;
         private Media? _droppedMedia;
+        private Media? _diagMedia;   // video size diagnostics logged once per media
         private long _vodProgressAnchorMs;
         private UpdateInfo? _pendingUpdate;
         private bool _updateBusy;
@@ -1182,6 +1183,13 @@ namespace IptvPlayer
                     var fps = v.Data.Video.FrameRateDen > 0 ? (double)v.Data.Video.FrameRateNum / v.Data.Video.FrameRateDen : 0;
                     StatVideo.Text = FourCC(v.Codec) + (fps > 0 ? $" · {fps:0.##} fps" : "");
                     if (w == 0 && v.Data.Video.Width > 0) StatResolution.Text = $"{v.Data.Video.Width}×{v.Data.Video.Height}{QualityTag(v.Data.Video.Height)}";
+                    if (!ReferenceEquals(_diagMedia, _currentMedia) && st.DisplayedPictures > 25)
+                    {
+                        _diagMedia = _currentMedia;
+                        Log.Write($"[{_nowPlayingItem.Name}] video: stream track {v.Data.Video.Width}x{v.Data.Video.Height} {FourCC(v.Codec)}, " +
+                                  $"player output {w}x{h}, hw decoding requested {_mediaPlayer.EnableHardwareDecoding}, " +
+                                  $"decoded {st.DecodedVideo} / shown {st.DisplayedPictures} / lost {st.LostPictures}");
+                    }
                 }
                 else StatVideo.Text = "—";
                 StatAudio.Text = a.TrackType == TrackType.Audio
