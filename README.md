@@ -49,9 +49,20 @@ Players that hand the URL straight to VLC then freeze or go black and restart fr
   clock (PCR) arriving slower than real time (**slow delivery**: ~2 s behind = reconnect *before* the picture freezes).
 - It reconnects immediately (first retry is instant, then backs off), always to the original URL so the provider's
   load balancer can pick a less busy edge; after repeated failures it rotates to the **backup servers** of the line.
-- The new connection is **stitched** onto the old one: cut on a 188-byte TS packet boundary, wait for the next video
-  keyframe, and shift PCR/PTS/DTS so the timeline continues where it left off. VLC keeps playing from its buffer; the
-  viewer sees a small jump in content instead of a freeze.
+- **No repeats after a reconnect (v2.3.1).** MegaOTT restarts a new connection at the beginning of a 10-second chunk,
+  18-26 s *behind* what the previous connection had already delivered, then sends ~3x faster to catch up. On the same
+  stream (same source clock) the relay drops everything VLC already has, per audio/video track by timestamp, and
+  continues at the exact next frame: no repeat, no skip, no decoder reset. (v2.2/2.3 joined the resent part on as if
+  it were new: the picture jumped back a few seconds after each invisible reconnect.)
+- **Backup feed / other clock:** the new feed's own catch-up burst is also content already watched, so the relay
+  drops it until the feed reaches its live edge (delivery back to real-time speed, typically 5-6 s), then joins at the
+  next keyframe and shifts PCR/PTS/DTS so VLC's timeline continues. If the provider *skipped ahead* during a stall,
+  it stitches at the next keyframe so VLC doesn't freeze on the gap.
+- **Detection judged by the reserve.** The relay estimates how much video VLC holds (content forwarded minus time
+  elapsed, ~25-30 s on MegaOTT thanks to its catch-up burst; shown in the info panel). A quiet connection is only
+  given up when "reserve - 10 s" has passed (3-30 s), and "slow delivery" means the reserve is below 8 s *and* draining.
+  MegaOTT delivers in chunks with pauses at the live edge; the old fixed 3 s / 2 s-lag rules reconnected every ~20 s
+  for nothing, and every needless reconnect costs a 20 s resend.
 - A watchdog restarts the player if the picture is frozen 12 s while the provider is fine, and never gives up on a
   live channel (retries forever with backoff, so the TV comes back by itself once the provider does).
 - Only one provider connection exists at a time (old socket closed before the new one opens) — lines with
@@ -78,6 +89,14 @@ Measured with the chaos mock (a drop / 6 s stall / 40 %-speed slowdown every 8-2
 |---|---|---|---|
 | v2.1 (VLC direct) | 57 | yes | 3 black-screen reconnects |
 | v2.2 (relay) | 6 | 0 | 0 — every cut absorbed |
+
+v2.3.1 on the real line (Bein 01, 3 min, a forced reconnect every 40 s on top of the provider's own cuts): 0.0 s
+replayed (95 s of resends dropped), 1 automatic feed switch (31.5 s of BK's resend skipped), frozen 4 s in total.
+Natural 150 s run: 1 reconnect (a real provider drop), frozen 1 s. Note the soak's "frozen seconds" counts frames
+only; it can't see a replay (v2.3 looked smooth there while repeating ~18 s per cut). `IPTVPLAYER_NO_DEDUPE=1`
+restores the old behaviour for A/B tests; `IPTVPLAYER_TEST_RECONNECT_EVERY=N` forces a reconnect every N seconds.
+Trade-off: a provider that does *not* resend on reconnect (mock with `--burst 2`) can't refill time lost in a stall
+any more (v2.3 refilled it by replaying), so it needs a bigger Buffer setting.
 
 ## Backup feeds ([BK], [BK1] ...)
 

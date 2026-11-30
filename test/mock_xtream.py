@@ -12,6 +12,7 @@ Also: backup feeds ("AR| TEST SPORTS 01 HD" + [BK] + [BK1], ids 11/12/13), movie
 support, and a fake GitHub "releases/latest" feed for the in-app updater.
   --bad-stream ID    only this live stream id gets chaos (and much more of it: an event every 3-6 s)
   --vod-406-first N  answer the first N movie/episode requests with HTTP 406 (provider refusing under load)
+  --burst SECONDS    a new connection starts this far behind live (MegaOTT: 18-26 s, then ~3x catch-up). Default 2
   --update-dir DIR   serve DIR as release assets at /gh/latest (tag from --update-tag, default v9.9.9)
 usage: python mock_xtream.py [port] [--chaos drop,stall,slow] [--seed N] [--bad-stream 11] ...
 Falls back to looping test.ts when ffmpeg isn't found.
@@ -32,6 +33,7 @@ def opt(name, default=None):
 BAD_STREAM = opt("--bad-stream")
 VOD_406 = [int(opt("--vod-406-first", "0"))]
 UPDATE_DIR = opt("--update-dir")
+BURST = float(opt("--burst", "2"))
 UPDATE_TAG = opt("--update-tag", "v9.9.9")
 MP4 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test.mp4")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -224,7 +226,7 @@ class H(BaseHTTPRequestHandler):
                     with open(TS, "rb") as f:
                         while chunk := f.read(188 * 64):
                             self.wfile.write(chunk); time.sleep(0.004)
-            seq = BC.burst_start()
+            seq = BC.burst_start(BURST)
             next_event = time.time() + random.uniform(*gap)
             slow_until = 0
             while True:

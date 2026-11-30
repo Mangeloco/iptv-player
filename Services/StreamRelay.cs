@@ -161,6 +161,7 @@ namespace IptvPlayer.Services
         private static readonly TimeSpan IdleNoClient = TimeSpan.FromSeconds(45);
         private const long StaleChunkMs = 4000;   // on a VLC re-attach, skip backlog older than this
         private const string UserAgent = "VLC/3.0.21 LibVLC/3.0.21";
+        private static readonly int TestReconnectEverySec = int.TryParse(Environment.GetEnvironmentVariable("IPTVPLAYER_TEST_RECONNECT_EVERY"), out var s) ? s : 0;
 
         private readonly HttpClient _http;
         private readonly IReadOnlyList<RelayFeed> _feeds;
@@ -189,7 +190,13 @@ namespace IptvPlayer.Services
         private DateTime _lastForcedUtc = DateTime.MinValue;
         private DateTime _noClientSinceUtc = DateTime.UtcNow;
         private long _upstreamBytes;
-        private readonly double _lagLimitSec;
+        private readonly double _bufferSec;
+        private readonly double _slowWaterSec;
+        private readonly Queue<(long ms, double est)> _estHistory = new();
+        private long _lastEstSampleMs;
+        /// <summary>Estimated seconds of video the player holds (relay's view). Updated while data flows.</summary>
+        public double LastBufferEstimate { get; private set; }
+        private double BufferEstimate(TsRetimer r) => Math.Max(0, r.ReserveSeconds(Environment.TickCount64) + _bufferSec);
         private DateTime _lastSlowUtc = DateTime.MinValue;
         private DateTime _streamingSinceUtc = DateTime.UtcNow;
 
@@ -216,6 +223,10 @@ namespace IptvPlayer.Services
         public int FeedIndex => _feedIdx;
         public RelayFeed CurrentFeed => _feeds[_feedIdx];
         public int FeedSwitches { get; private set; }
+        /// <summary>Seconds of already-played content the provider re-sent after reconnects (dropped, never shown).</summary>
+        public double DuplicateSecondsDropped { get; private set; }
+        /// <summary>Must stay 0: seconds the viewer saw repeated after a reconnect.</summary>
+        public double ReplayedSeconds { get; private set; }
 
         /// <summary>Raised (thread pool) after the relay moved to another feed: (session, from, to, reason).</summary>
         public event Action<RelaySession, RelayFeed, RelayFeed, string>? FeedChanged;
@@ -234,8 +245,8 @@ namespace IptvPlayer.Services
 
         internal RelaySession(HttpClient http, IReadOnlyList<RelayFeed> feeds, string label, int port, Task? previous, int playerBufferMs)
         {
-            // take a fresh connection once the provider has eaten ~40% of the player's buffer
-            _lagLimitSec = Math.Clamp(playerBufferMs / 1000.0 * 0.4, 1.0, 2.5);
+            _bufferSec = playerBufferMs / 1000.0;
+            _slowWaterSec = Math.Max(8, _bufferSec * 0.8);
             _http = http;
             _feeds = feeds.Count > 0 && feeds.All(f => f.Urls.Count > 0) ? feeds : throw new ArgumentException("no upstream url");
             Label = label;
@@ -284,7 +295,7 @@ namespace IptvPlayer.Services
             int idx = 0;
             bool everStreamed = false;
             var aligner = new TsAligner();
-            var retimer = new TsRetimer();
+            var retimer = new TsRetimer { MinReserveForCatchUp = 12 - _bufferSec, ReserveFloor = -_bufferSec };   // keep >= 12 s in the player while skipping a burst
             var buf = new byte[64 * 1024];
 
             while (!ct.IsCancellationRequested)
@@ -339,7 +350,10 @@ namespace IptvPlayer.Services
                     {
                         using var readCts = CancellationTokenSource.CreateLinkedTokenSource(connCts.Token);
                         _readCts = readCts;
-                        readCts.CancelAfter(bytesThisConn > 0 ? StallTimeout : FirstByteTimeout);
+                        // quiet connection: give up only while the player still has enough in reserve to cover a rejoin
+                        // (this provider resends ~20 s on a reconnect and needs ~7 s to catch up again)
+                        var stallFor = TimeSpan.FromSeconds(Math.Clamp(BufferEstimate(retimer) - 10, StallTimeout.TotalSeconds, 30));
+                        readCts.CancelAfter(bytesThisConn > 0 ? stallFor : FirstByteTimeout);
                         int n;
                         try { n = await body.ReadAsync(buf, readCts.Token); }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -349,7 +363,7 @@ namespace IptvPlayer.Services
                             _forcedReason = null;
                             if (fr != null) { forced = true; throw new UpstreamIssue(fr); }
                             throw new UpstreamIssue(bytesThisConn > 0
-                                ? $"no data for {StallTimeout.TotalSeconds:0.#} s (provider stalled)"
+                                ? $"no data for {stallFor.TotalSeconds:0.#} s (provider stalled, ~{BufferEstimate(retimer):0} s left in the buffer)"
                                 : "connected but provider sent nothing");
                         }
                         if (n == 0) throw new UpstreamIssue("provider closed the connection");
@@ -366,6 +380,14 @@ namespace IptvPlayer.Services
                         }
 
                         var outData = retimer.Process(aligned, Environment.TickCount64);
+                        if (retimer.RejoinReport is { } rr)
+                        {
+                            retimer.RejoinReport = null;
+                            DuplicateSecondsDropped = retimer.DuplicateSecondsDropped;
+                            Log.Write($"[{Label}] rejoin on {CurrentFeed.Label}: {rr}");
+                        }
+                        DuplicateSecondsDropped = retimer.DuplicateSecondsDropped;
+                        ReplayedSeconds = retimer.ReplayedSeconds;
                         if (outData == null) continue;   // holding the start of a new connection until its first PCR
                         var chunk = new Chunk(Environment.TickCount64, outData);
                         while (!_ch.Writer.TryWrite(chunk))
@@ -398,13 +420,21 @@ namespace IptvPlayer.Services
                         }
                         if (ConsecutiveFailures > 0 && bytesThisConn > 512 * 1024) ConsecutiveFailures = 0;
 
-                        if (retimer.LagSeconds > _lagLimitSec && (DateTime.UtcNow - _lastSlowUtc).TotalSeconds > 15)
+                        // slow provider = the player's reserve is low AND draining (a pause between chunks while we hold
+                        // plenty is normal for this provider and must not cause a reconnect)
+                        var est = BufferEstimate(retimer);
+                        long nowMs = Environment.TickCount64;
+                        if (nowMs - _lastEstSampleMs >= 1000) { _estHistory.Enqueue((nowMs, est)); _lastEstSampleMs = nowMs; while (_estHistory.Count > 0 && nowMs - _estHistory.Peek().ms > 10_000) _estHistory.Dequeue(); }
+                        double drained = _estHistory.Count > 0 ? _estHistory.Peek().est - est : 0;
+                        LastBufferEstimate = est;
+                        if (est < _slowWaterSec && drained > 2 && (DateTime.UtcNow - _lastSlowUtc).TotalSeconds > 15)
                         {
                             // a slow edge tends to stay slow: if this keeps happening, move to the next server
                             if (_urls.Count > 1 && (DateTime.UtcNow - _lastSlowUtc).TotalSeconds < 90) idx = (idx + 1) % _urls.Count;
                             _lastSlowUtc = DateTime.UtcNow;
                             forced = true;
-                            throw new UpstreamIssue($"provider fell {retimer.LagSeconds:0.0} s behind real time (slow delivery)");
+                            _estHistory.Clear();
+                            throw new UpstreamIssue($"provider too slow: buffer down to ~{est:0} s and draining (slow delivery)");
                         }
                     }
                 }
@@ -425,7 +455,8 @@ namespace IptvPlayer.Services
                 ConsecutiveFailures++;
                 LastIssue = issue;
                 LastIssueAt = DateTime.Now;
-                Log.Write($"[{Label}] cut: {issue} · {CurrentFeed.Label} on {host} · {bytesThisConn / 1024:N0} KB on this connection · attempt {ConsecutiveFailures}");
+                Log.Write($"[{Label}] cut: {issue} · {CurrentFeed.Label} on {host} · {bytesThisConn / 1024:N0} KB on this connection · attempt {ConsecutiveFailures}" +
+                          $" · so far: {DuplicateSecondsDropped:0.0} s of repeats dropped, {ReplayedSeconds:0.0} s replayed");
 
                 // backup feeds: leave a feed that is down or keeps cutting
                 var now = DateTime.UtcNow;
@@ -485,6 +516,9 @@ namespace IptvPlayer.Services
             while (!ct.IsCancellationRequested)
             {
                 try { await Task.Delay(5000, ct); } catch { return; }
+                // test hook: force a reconnect every N seconds to exercise rejoin handling on a real provider
+                if (TestReconnectEverySec > 0 && State == UpstreamState.Streaming && (DateTime.UtcNow - _streamingSinceUtc).TotalSeconds >= TestReconnectEverySec)
+                    RequestReconnect("test: forced reconnect");
                 if (!ClientConnected && DateTime.UtcNow - _noClientSinceUtc > IdleNoClient)
                 {
                     Log.Write($"[{Label}] no player attached for {IdleNoClient.TotalSeconds:0} s, closing provider connection");
@@ -554,164 +588,314 @@ namespace IptvPlayer.Services
     }
 
     /// <summary>
-    /// Makes provider reconnects invisible to VLC's clock and measures delivery speed.
+    /// Joins provider reconnects so VLC sees one continuous stream, and measures delivery speed.
     ///
-    /// A reconnect joins the provider at its live point, usually a few seconds ahead of where VLC is playing. With raw
-    /// timestamps VLC sees the clock jump and freezes on the last frame until it catches up. The retimer shifts every
-    /// PCR/PTS/DTS of the new connection so its first PCR lands one frame after the last PCR of the previous connection:
-    /// VLC sees one continuous stream (with a small content skip) and keeps playing from its buffer.
+    /// Reconnect to the SAME stream (same source clock). MegaOTT restarts a new connection at the beginning of a
+    /// 10-second chunk, 18-26 s behind what the previous connection had already delivered, then bursts at ~3x to catch
+    /// up. VLC already has that content, so the retimer drops every PES it already forwarded (per PID, by source PTS)
+    /// and continues at the exact next frame with the same timestamp offset: no repeat, no skip, no decoder reset.
+    /// (v2.2/2.3 stitched the resent part on as if it were new: viewers saw the picture jump back a few seconds.)
     ///
-    /// The same PCRs tell how fast the provider delivers relative to real time. <see cref="LagSeconds"/> grows when the
-    /// provider is slower than real time; the session takes a fresh connection before the player's buffer runs dry.
+    /// Reconnect to a DIFFERENT clock (backup feed, provider restarted its encoder): wait for a keyframe, then shift
+    /// PCR/PTS/DTS so the new first PCR lands one frame after the last forwarded one (stitch with a content jump).
+    ///
+    /// <see cref="LagSeconds"/>: how far the provider has fallen behind real time (PCR progress vs wall clock).
+    /// Set IPTVPLAYER_NO_DEDUPE=1 to get the old always-stitch behaviour (A/B tests).
     /// </summary>
     internal sealed class TsRetimer
     {
         private const int P = 188;
-        private const long Wrap = 1L << 33;     // PCR base / PTS / DTS are 33-bit, 90 kHz
-        private const long AnchorGap = 3600;    // 40 ms
+        private const long Wrap = 1L << 33;              // PCR base / PTS / DTS: 33 bit, 90 kHz
+        private const long AnchorGap = 3600;             // 40 ms
         private const int MaxHold = 2 * 1024 * 1024;
+        private const long MaxGateMs = 3000;
+        private const long SameClockBack = 180L * 90000; // a rejoin up to 3 min behind = same clock, overlapping
+        private const long SameClockAhead = 45000;       // up to 0.5 s ahead = same clock, no gap worth stitching
+        private const long SameClockGapMax = 120L * 90000; // up to 2 min ahead = same clock with a gap
+        private static readonly bool NoDedupe = Environment.GetEnvironmentVariable("IPTVPLAYER_NO_DEDUPE") == "1";
+
+        private enum Phase { Running, Deciding, CatchingUp, Gating, Anchoring }
+
+        // CatchingUp (joining a DIFFERENT clock): the new feed starts its burst ~20 s behind its live edge, i.e.
+        // content the viewer already watched on the old feed. Drop it until the burst ends (content arrives at
+        // ~real-time speed again = live edge), then start at the next keyframe. Bounded by time and by the reserve.
+        private const long MaxCatchUpMs = 15000;
+        private long _cuFirstPcr = -1, _cuFirstWallMs, _cuStartMs;
+        private readonly Queue<(long ms, double ahead)> _cuHist = new();
+        private double _cuDropped;
+        /// <summary>Catch-up may only drop content while the reserve stays above this (set by the session).</summary>
+        public double MinReserveForCatchUp { get; set; } = 3;
+        private Phase _phase = Phase.Running;
+        private readonly MemoryStream _hold = new();
 
         private long _offset;
-        private bool _needAnchor, _haveLast;
+        private bool _haveLast;
         private long _lastPcrOut;
+        private long _lastSrcPcr = -1;                    // source clock of the last PCR we forwarded
         private int _pcrPid = -1;
-        private readonly List<byte[]> _held = new();
-        private int _heldBytes;
-        private long _lastPcrIn = -1, _lastWallMs;
-        // keyframe gate: after a reconnect, skip video until the next random-access point so the decoder doesn't
-        // freeze on frames that reference pictures we never received
+        private readonly Dictionary<int, long> _lastSrcPts = new();   // per PES PID: last forwarded source PTS
+        private readonly HashSet<int> _pesPids = new();
+        private readonly Dictionary<int, bool> _dropping = new();     // PID's current PES is a resend
+        private bool _dedupe, _sameClockRejoin;
         private int _videoPid = -1;
-        private bool _videoRai;          // this stream marks keyframes with random_access_indicator
-        private bool _waitKey;
+        private bool _videoRai;
         private long _gateStartMs;
-        private const long MaxGateMs = 3000;
+        private long _lastPcrIn = -1, _lastWallMs;
 
         public double LagSeconds { get; private set; }
-        public bool Shifting => _offset != 0;
+
+        // Reserve: seconds of content forwarded beyond real time since playback began (output clock, so it is
+        // continuous across dedupe rejoins and feed stitches; dropped resends do not count). The player buffer is
+        // roughly Reserve + its own network cache. Floor -60 s.
+        private long _lastOutForReserve = -1, _reserveWallMs;
+        private double _reserve;
+        public double ReserveSeconds(long nowMs) => _lastOutForReserve < 0 ? 0 : Math.Max(ReserveFloor, _reserve - (nowMs - _reserveWallMs) / 1000.0);
+        /// <summary>Lowest the reserve can go: minus the player's own cache (when it runs dry VLC pauses and refills that much).</summary>
+        public double ReserveFloor { get; set; } = -5;
+
+        /// <summary>Total seconds of already-delivered content the provider re-sent and we dropped.</summary>
+        public double DuplicateSecondsDropped { get; private set; }
+        /// <summary>Diagnostic, must stay 0: content that went backwards on a same-clock rejoin (= viewer sees a repeat).</summary>
+        public double ReplayedSeconds { get; private set; }
+        /// <summary>Set once per connection after its first PCR: what kind of join happened. Read and clear.</summary>
+        public string? RejoinReport { get; set; }
 
         public void NewConnection()
         {
-            _needAnchor = _haveLast;
-            _waitKey = _haveLast && _videoRai && _videoPid >= 0;
-            _gateStartMs = -1;
-            _held.Clear();
-            _heldBytes = 0;
+            _hold.SetLength(0);
             _pcrPid = -1;
             _lastPcrIn = -1;
             LagSeconds = 0;
+            _dedupe = false;
+            _sameClockRejoin = false;
+            _dropping.Clear();
+            _phase = _haveLast ? Phase.Deciding : Phase.Running;
         }
 
         /// <summary>We stopped reading on purpose (player not consuming): don't count that as provider slowness.</summary>
         public void PausePacing() => _lastPcrIn = -1;
 
-        /// <summary>Rewrites in place. Returns bytes to forward, or null while holding the start of a new connection until its first PCR.</summary>
+        /// <summary>Rewrites in place; returns the bytes to forward (null = nothing yet).</summary>
         public byte[]? Process(byte[] data, long nowMs)
         {
-            if (_waitKey)
-            {
-                if (_gateStartMs < 0) _gateStartMs = nowMs;
-                int k = FindKeyframe(data);
-                if (k < 0)
-                {
-                    if (nowMs - _gateStartMs < MaxGateMs) return null;
-                    _waitKey = false;                      // no keyframe in time: forward anyway
-                }
-                else
-                {
-                    _waitKey = false;
-                    if (k > 0) data = data.AsSpan(k).ToArray();
-                }
-            }
-            if (_needAnchor)
-            {
-                _held.Add(data);
-                _heldBytes += data.Length;
-                if (FindPcr(data, out var pcrIn))
-                {
-                    _offset = Mod(_lastPcrOut + AnchorGap - pcrIn);
-                    _needAnchor = false;
-                }
-                else if (_heldBytes < MaxHold) return null;
-                else _needAnchor = false;   // no PCR at all: forward with the previous offset
-                var all = _held.Count == 1 ? _held[0] : Concat(_held, _heldBytes);
-                _held.Clear();
-                _heldBytes = 0;
-                Rewrite(all, nowMs);
-                return all;
-            }
-            Rewrite(data, nowMs);
-            return data;
+            var outp = new MemoryStream(data.Length);
+            for (int o = 0; o + P <= data.Length; o += P) Step(data, o, nowMs, outp);
+            return outp.Length > 0 ? outp.ToArray() : null;
         }
 
-        private int FindKeyframe(byte[] d)
+        private void Step(byte[] d, int o, long now, MemoryStream outp)
         {
-            for (int o = 0; o + P <= d.Length; o += P)
+            if (d[o] != 0x47) return;
+            switch (_phase)
             {
-                if (d[o] != 0x47 || (d[o + 1] & 0x40) == 0 || ((d[o + 3] >> 4) & 2) == 0) continue;
-                if ((((d[o + 1] & 0x1F) << 8) | d[o + 2]) != _videoPid) continue;
-                if (d[o + 4] >= 1 && (d[o + 5] & 0x40) != 0) return o;
-            }
-            return -1;
-        }
-
-        private bool FindPcr(byte[] d, out long pcr)
-        {
-            for (int o = 0; o + P <= d.Length; o += P)
-            {
-                if (d[o] != 0x47 || ((d[o + 3] >> 4) & 2) == 0) continue;
-                int alen = d[o + 4];
-                if (alen < 7 || alen > 183 || (d[o + 5] & 0x10) == 0) continue;
-                int pid = ((d[o + 1] & 0x1F) << 8) | d[o + 2];
-                if (_pcrPid >= 0 && pid != _pcrPid) continue;
-                _pcrPid = pid;
-                pcr = ReadPcr(d, o + 6);
-                return true;
-            }
-            pcr = 0;
-            return false;
-        }
-
-        private void Rewrite(byte[] d, long nowMs)
-        {
-            for (int o = 0; o + P <= d.Length; o += P)
-            {
-                if (d[o] != 0x47) continue;
-                int pid = ((d[o + 1] & 0x1F) << 8) | d[o + 2];
-                bool pusi = (d[o + 1] & 0x40) != 0;
-                int afc = (d[o + 3] >> 4) & 3;
-                int payload = o + 4;
-                if ((afc & 2) != 0)
-                {
-                    int alen = d[o + 4];
-                    if (alen > 183) continue;
-                    if (alen >= 1 && pusi && pid == _videoPid && (d[o + 5] & 0x40) != 0) _videoRai = true;
-                    if (alen >= 7 && (d[o + 5] & 0x10) != 0)
+                case Phase.Deciding:
+                    _hold.Write(d, o, P);
+                    if (TryPcr(d, o, out var pid, out var pcr) && (_pcrPid < 0 || pid == _pcrPid))
                     {
-                        long pcr = ReadPcr(d, o + 6);
-                        if (_pcrPid < 0) _pcrPid = pid;
-                        long outPcr = Mod(pcr + _offset);
-                        if (pid == _pcrPid)
+                        _pcrPid = pid;
+                        long diff = SignedDiff(pcr, _lastSrcPcr);
+                        bool same = !NoDedupe && _lastSrcPcr >= 0 && diff <= SameClockAhead && diff >= -SameClockBack;
+                        _sameClockRejoin = _lastSrcPcr >= 0 && diff <= SameClockAhead && diff >= -SameClockBack;
+                        // same clock but AHEAD (the provider skipped content during a stall): nothing to drop and no
+                        // burst of old content to skip; just stitch at the next keyframe so VLC doesn't freeze on the gap
+                        bool sameClockGap = _lastSrcPcr >= 0 && diff > SameClockAhead && diff <= SameClockGapMax;
+                        if (same)
                         {
-                            Pace(pcr, nowMs);
-                            _lastPcrOut = outPcr;
-                            _haveLast = true;
+                            _dedupe = true;
+                            _phase = Phase.Running;
+                            RejoinReport = diff < 0
+                                ? $"same stream clock, provider resent {-diff / 90000.0:0.0} s we already had: dropping the repeat"
+                                : "same stream clock, continuing";
                         }
-                        if (_offset != 0) WritePcr(d, o + 6, outPcr);
+                        else
+                        {
+                            _phase = _sameClockRejoin || sameClockGap ? (_videoRai && _videoPid >= 0 ? Phase.Gating : Phase.Anchoring) : Phase.CatchingUp;
+                            _gateStartMs = now;
+                            _cuFirstPcr = -1; _cuStartMs = now; _cuHist.Clear(); _cuDropped = 0;
+                            RejoinReport = sameClockGap
+                                ? $"same stream clock, provider skipped ahead {diff / 90000.0:0.0} s: stitching at the next keyframe"
+                                : _sameClockRejoin
+                                ? $"same stream clock {diff / 90000.0:+0.0;-0.0} s, stitching (dedupe disabled)"
+                                : "new stream clock (other feed / encoder restart): stitching at the next keyframe";
+                        }
+                        ReplayHold(now, outp);
                     }
-                    payload = o + 5 + alen;
-                }
-                if (!pusi || (afc & 1) == 0 || payload + 14 > o + P) continue;
-                if (d[payload] != 0 || d[payload + 1] != 0 || d[payload + 2] != 1) continue;
-                byte sid = d[payload + 3];
-                if (_videoPid < 0 && sid >= 0xE0 && sid <= 0xEF) _videoPid = pid;
-                if (_offset == 0) continue;
-                if (sid is 0xBC or 0xBE or 0xBF or 0xF0 or 0xF1 or 0xF2 or 0xF8 or 0xFF) continue;
-                if ((d[payload + 6] & 0xC0) != 0x80) continue;     // no MPEG-2 PES optional header
-                int flags = d[payload + 7] >> 6;
-                if ((flags & 2) != 0) WriteTs(d, payload + 9, Mod(ReadTs(d, payload + 9) + _offset));
-                if (flags == 3 && payload + 19 <= o + P) WriteTs(d, payload + 14, Mod(ReadTs(d, payload + 14) + _offset));
+                    else if (_hold.Length >= MaxHold) { _phase = Phase.Running; RejoinReport = "no PCR in 2 MB: forwarding as is"; ReplayHold(now, outp); }
+                    return;
+
+                case Phase.CatchingUp:
+                    if (TryPcr(d, o, out var cpid, out var cpcr) && (_pcrPid < 0 || cpid == _pcrPid))
+                    {
+                        _pcrPid = cpid;
+                        if (_cuFirstPcr < 0) { _cuFirstPcr = cpcr; _cuFirstWallMs = now; }
+                        double ahead = SignedDiff(cpcr, _cuFirstPcr) / 90000.0 - (now - _cuFirstWallMs) / 1000.0;
+                        _cuDropped = SignedDiff(cpcr, _cuFirstPcr) / 90000.0;
+                        _cuHist.Enqueue((now, ahead));
+                        // trend over 3 s: a burst gains ~2 s of content per second; at the live edge the gain is ~0
+                        // (chunky delivery makes shorter windows jumpy)
+                        while (_cuHist.Count > 1 && now - _cuHist.Peek().ms > 3000) _cuHist.Dequeue();
+                        bool liveEdge = now - _cuHist.Peek().ms >= 2500 && ahead - _cuHist.Peek().ahead < 1.0;
+                        bool giveUp = now - _cuStartMs > MaxCatchUpMs || ReserveSeconds(now) < MinReserveForCatchUp;
+                        if (liveEdge || giveUp)
+                        {
+                            RejoinReport = $"new stream clock (other feed): skipped {_cuDropped:0.0} s of catch-up burst in {(now - _cuStartMs) / 1000.0:0.0} s " +
+                                           (liveEdge ? "(reached its live edge)" : "(stopped early to protect the buffer)") + ", joining at the next keyframe";
+                            _phase = _videoRai && _videoPid >= 0 ? Phase.Gating : Phase.Anchoring;
+                            _gateStartMs = now;
+                            Step(d, o, now, outp);
+                            return;
+                        }
+                    }
+                    else if (now - _cuStartMs > MaxCatchUpMs) { RejoinReport = "new stream clock: no PCR during catch-up, joining at the next keyframe"; _phase = Phase.Gating; _gateStartMs = now; }
+                    return;   // dropped: the new feed re-running what was already watched
+
+                case Phase.Gating:
+                    if (IsVideoKeyframeStart(d, o) || now - _gateStartMs > MaxGateMs) { _phase = Phase.Anchoring; Step(d, o, now, outp); }
+                    return;   // dropped: P-frames referencing pictures VLC never got
+
+                case Phase.Anchoring:
+                    _hold.Write(d, o, P);
+                    if (TryPcr(d, o, out var apid, out var apcr) && (_pcrPid < 0 || apid == _pcrPid))
+                    {
+                        _pcrPid = apid;
+                        _offset = Mod(_lastPcrOut + AnchorGap - apcr);
+                        _lastSrcPts.Clear();             // new clock: old per-PID positions mean nothing
+                        _dedupe = false;
+                        _phase = Phase.Running;
+                        ReplayHold(now, outp);
+                    }
+                    else if (_hold.Length >= MaxHold) { _phase = Phase.Running; ReplayHold(now, outp); }
+                    return;
+
+                default:
+                    RunPacket(d, o, now, outp);
+                    return;
             }
         }
+
+        private void ReplayHold(long now, MemoryStream outp)
+        {
+            var buf = _hold.ToArray();
+            _hold.SetLength(0);
+            for (int o = 0; o + P <= buf.Length; o += P) Step(buf, o, now, outp);
+        }
+
+        private void RunPacket(byte[] d, int o, long now, MemoryStream outp)
+        {
+            int pid = ((d[o + 1] & 0x1F) << 8) | d[o + 2];
+            bool pusi = (d[o + 1] & 0x40) != 0;
+            int afc = (d[o + 3] >> 4) & 3;
+            int payload = o + 4;
+            bool hasPcr = false;
+            long pcr = 0;
+            if ((afc & 2) != 0)
+            {
+                int alen = d[o + 4];
+                if (alen > 183) return;   // corrupt
+                if (alen >= 1 && pusi && pid == _videoPid && (d[o + 5] & 0x40) != 0) _videoRai = true;
+                if (alen >= 7 && (d[o + 5] & 0x10) != 0)
+                {
+                    hasPcr = true;
+                    pcr = ReadPcr(d, o + 6);
+                    if (_pcrPid < 0) _pcrPid = pid;
+                    if (pid == _pcrPid) Pace(pcr, now);
+                }
+                payload = o + 5 + alen;
+            }
+
+            long srcPts = -1; int ptsAt = -1, dtsAt = -1;
+            if (pusi && (afc & 1) != 0 && payload + 14 <= o + P && d[payload] == 0 && d[payload + 1] == 0 && d[payload + 2] == 1)
+            {
+                byte sid = d[payload + 3];
+                bool hasHeader = !(sid is 0xBC or 0xBE or 0xBF or 0xF0 or 0xF1 or 0xF2 or 0xF8 or 0xFF) && (d[payload + 6] & 0xC0) == 0x80;
+                if (hasHeader)
+                {
+                    _pesPids.Add(pid);
+                    if (_videoPid < 0 && sid >= 0xE0 && sid <= 0xEF) _videoPid = pid;
+                    int flags = d[payload + 7] >> 6;
+                    if ((flags & 2) != 0) { ptsAt = payload + 9; srcPts = ReadTs(d, ptsAt); }
+                    if (flags == 3 && payload + 19 <= o + P) dtsAt = payload + 14;
+                }
+            }
+
+            if (_dedupe)
+            {
+                if (srcPts >= 0)
+                {
+                    bool dup = _lastSrcPts.TryGetValue(pid, out var last) && SignedDiff(srcPts, last) <= 0;
+                    _dropping[pid] = dup;
+                    if (dup && pid == _videoPid) DuplicateSecondsDropped += 0;  // counted from PCR below
+                }
+                if (_dropping.TryGetValue(pid, out var dr) && dr) { CountDupPcr(hasPcr, pid, pcr); return; }
+                if (hasPcr && pid == _pcrPid && _lastSrcPcr >= 0 && SignedDiff(pcr, _lastSrcPcr) <= 0)
+                {
+                    // a PCR from the resent part on a packet we keep: drop it if it carries nothing else,
+                    // otherwise neutralise the PCR (only when no other adaptation fields follow it)
+                    if ((afc & 1) == 0 || payload >= o + P) { CountDupPcr(true, pid, pcr); return; }
+                    if ((d[o + 5] & 0x0F) == 0) { d[o + 5] &= 0xEF; hasPcr = false; }
+                }
+            }
+
+            // diagnostic: content going backwards on a same-clock rejoin = the viewer sees a repeat
+            if (srcPts >= 0 && pid == _videoPid && _sameClockRejoin && _lastSrcPts.TryGetValue(pid, out var lv))
+            {
+                long back = SignedDiff(lv, srcPts);
+                if (back > 45000) ReplayedSeconds += back / 90000.0;
+            }
+
+            if (srcPts >= 0) _lastSrcPts[pid] = srcPts;
+            if (hasPcr && pid == _pcrPid)
+            {
+                if (_lastSrcPcr >= 0 && _dedupe) { /* forward progress */ }
+                _lastSrcPcr = pcr;
+                long outPcr = Mod(pcr + _offset);
+                if (_lastOutForReserve >= 0)
+                {
+                    var r = ReserveSeconds(now);
+                    double dpo = SignedDiff(outPcr, _lastOutForReserve) / 90000.0;
+                    _reserve = Math.Min(120, dpo > 0 && dpo < 5 ? r + dpo : r);
+                }
+                else _reserve = 0;
+                _lastOutForReserve = outPcr;
+                _reserveWallMs = now;
+                _lastPcrOut = outPcr;
+                _haveLast = true;
+                if (_offset != 0) WritePcr(d, o + 6, outPcr);
+            }
+            if (_offset != 0)
+            {
+                if (ptsAt >= 0) WriteTs(d, ptsAt, Mod(ReadTs(d, ptsAt) + _offset));
+                if (dtsAt >= 0) WriteTs(d, dtsAt, Mod(ReadTs(d, dtsAt) + _offset));
+            }
+            outp.Write(d, o, P);
+        }
+
+        private long _lastDupPcr = -1;
+        private void CountDupPcr(bool hasPcr, int pid, long pcr)
+        {
+            if (!hasPcr || pid != _pcrPid) return;
+            if (_lastDupPcr >= 0)
+            {
+                var step = SignedDiff(pcr, _lastDupPcr);
+                if (step > 0 && step < 90000) DuplicateSecondsDropped += step / 90000.0;
+            }
+            _lastDupPcr = pcr;
+        }
+
+        private bool TryPcr(byte[] d, int o, out int pid, out long pcr)
+        {
+            pid = ((d[o + 1] & 0x1F) << 8) | d[o + 2];
+            pcr = 0;
+            if (((d[o + 3] >> 4) & 2) == 0) return false;
+            int alen = d[o + 4];
+            if (alen < 7 || alen > 183 || (d[o + 5] & 0x10) == 0) return false;
+            pcr = ReadPcr(d, o + 6);
+            return true;
+        }
+
+        private bool IsVideoKeyframeStart(byte[] d, int o) =>
+            (d[o + 1] & 0x40) != 0 && ((d[o + 3] >> 4) & 2) != 0 &&
+            ((((d[o + 1] & 0x1F) << 8) | d[o + 2]) == _videoPid) && d[o + 4] >= 1 && (d[o + 5] & 0x40) != 0;
 
         private void Pace(long pcr, long nowMs)
         {
@@ -726,6 +910,8 @@ namespace IptvPlayer.Services
         }
 
         private static long Mod(long v) => ((v % Wrap) + Wrap) % Wrap;
+        /// <summary>a - b on the 33-bit clock, in (-2^32, 2^32].</summary>
+        private static long SignedDiff(long a, long b) { var d = Mod(a - b); return d > Wrap / 2 ? d - Wrap : d; }
 
         private static long ReadPcr(byte[] b, int i) =>
             ((long)b[i] << 25) | ((long)b[i + 1] << 17) | ((long)b[i + 2] << 9) | ((long)b[i + 3] << 1) | ((long)b[i + 4] >> 7);
@@ -736,11 +922,11 @@ namespace IptvPlayer.Services
             b[i + 1] = (byte)(v >> 17);
             b[i + 2] = (byte)(v >> 9);
             b[i + 3] = (byte)(v >> 1);
-            b[i + 4] = (byte)(((v & 1) << 7) | (b[i + 4] & 0x7F));   // keep reserved bits + extension high bit
+            b[i + 4] = (byte)(((v & 1) << 7) | (b[i + 4] & 0x7F));
         }
 
         private static long ReadTs(byte[] b, int i) =>
-            (((long)(b[i] >> 1) & 0x07) << 30) | ((long)b[i + 1] << 22) | (((long)b[i + 2] >> 1) << 15) | ((long)b[i + 3] << 7) | ((long)b[i + 4] >> 1);
+            ((long)((b[i] >> 1) & 0x07) << 30) | ((long)b[i + 1] << 22) | ((long)(b[i + 2] >> 1) << 15) | ((long)b[i + 3] << 7) | ((long)b[i + 4] >> 1);
 
         private static void WriteTs(byte[] b, int i, long v)
         {
@@ -749,14 +935,6 @@ namespace IptvPlayer.Services
             b[i + 2] = (byte)((((v >> 15) & 0x7F) << 1) | 1);
             b[i + 3] = (byte)(v >> 7);
             b[i + 4] = (byte)(((v & 0x7F) << 1) | 1);
-        }
-
-        private static byte[] Concat(List<byte[]> parts, int total)
-        {
-            var r = new byte[total];
-            int o = 0;
-            foreach (var p in parts) { Buffer.BlockCopy(p, 0, r, o, p.Length); o += p.Length; }
-            return r;
         }
     }
 

@@ -1119,7 +1119,7 @@ namespace IptvPlayer
             else if (s == null) StatLink.Text = _directFallback ? "Direct (not MPEG-TS)" : "Direct (relay off)";
             else StatLink.Text = s.State switch
             {
-                UpstreamState.Streaming => $"OK · {FeedTag(s)}{s.CurrentHost}",
+                UpstreamState.Streaming => $"OK · {FeedTag(s)}~{s.LastBufferEstimate:0} s buffered · {s.CurrentHost}",
                 UpstreamState.Recovering => $"Reconnecting {(DateTime.UtcNow - s.RecoveringSinceUtc).TotalSeconds:0}s · {FeedTag(s)}{s.CurrentHost}",
                 UpstreamState.Connecting => $"Connecting · {FeedTag(s)}{s.CurrentHost}",
                 _ => "Idle"

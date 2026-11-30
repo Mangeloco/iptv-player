@@ -9,6 +9,7 @@ param(
   [string]$CategoryId = "1",
   [string]$StreamId = "1",
   [int]$AutoFeeds = 1,
+  [string]$ProfileKey = "test@http://127.0.0.1:8089",   # saved line to use (default: the mock)
   [string]$Exe = "C:\Users\Loco\.openclaw\workspace\iptv-player\bin\Release\net8.0-windows\IptvPlayer.exe"
 )
 $ErrorActionPreference = "Stop"
@@ -19,7 +20,7 @@ $enc = [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::P
 # add/refresh the mock line without touching other saved lines (python: PS 5.1 mangles JSON arrays)
 $env:SOAK_ENC = $enc
 python -I -c "import json,os;p=os.path.join(os.environ['APPDATA'],'IptvPlayer','profiles.json');d=json.load(open(p,encoding='utf-8-sig')) if os.path.exists(p) else [];d=[x for x in d if '127.0.0.1' not in x['ServerUrl']]+[dict(Name='test@http://127.0.0.1:8089',ServerUrl='http://127.0.0.1:8089',Username='test',PasswordEncrypted=os.environ['SOAK_ENC'],BackupServers='')];json.dump(d,open(p,'w',encoding='utf-8'),indent=2)"
-$set = [pscustomobject]@{ Volume=0; InfoPanelVisible=$true; LastTab="Live"; LastCategoryId=$CategoryId; LastStreamId=$StreamId; LastProfileKey="test@http://127.0.0.1:8089"; BufferMs=$BufferMs; UseRelay=[bool]$Relay; AutoSwitchFeeds=[bool]$AutoFeeds; AutoCheckUpdates=$false } | ConvertTo-Json
+$set = [pscustomobject]@{ Volume=0; InfoPanelVisible=$true; LastTab="Live"; LastCategoryId=$CategoryId; LastStreamId=$StreamId; LastProfileKey=$ProfileKey; BufferMs=$BufferMs; UseRelay=[bool]$Relay; AutoSwitchFeeds=[bool]$AutoFeeds; AutoCheckUpdates=$false } | ConvertTo-Json
 [IO.File]::WriteAllText("$appData\settings.json", $set)
 
 Get-Process IptvPlayer -ErrorAction SilentlyContinue | Stop-Process -Force

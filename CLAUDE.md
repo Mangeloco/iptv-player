@@ -63,6 +63,16 @@ off-the-shelf player was expensive, buggy or laggy.
 - Real-line test credentials live only in the app's DPAPI profile on this host; probe helpers in
   `C:\Users\Administrator\iptv-probe\line.py` read them from there (never put them in files/commits).
 
+## v2.3.1 (2026-11-30): no replay after reconnects
+- Loco saw the picture "go back ~5 s" during a game. Cause: MegaOTT restarts a reconnect at a 10-s chunk boundary
+  18-26 s behind the previous connection (same source PCR clock), bursting ~3x; the v2.2 stitch appended that resend.
+  `TsRetimer` now has phases Deciding → (same clock: per-PID PTS dedupe, same offset) / (same clock ahead: Gating →
+  Anchoring) / (new clock: CatchingUp = drop the new feed's burst until live edge, 3-s trend, keep ≥ 12 s reserve →
+  Gating → Anchoring). Diagnostics in the log: "rejoin on <feed>: ..." and "so far: X s of repeats dropped, Y s replayed".
+- Detectors are reserve-based (`RelaySession.BufferEstimate`): stall = clamp(est - 10, 3, 30) s, slow = est < 8 s and
+  drained > 2 s over 10 s. The old fixed rules fired every ~20 s on MegaOTT (chunky delivery at the live edge).
+- Mock: `--burst 20` reproduces the resend. The frame-count soak can't see replays; read the rejoin log lines.
+
 ## User data / secrets
 - Saved lines: `%AppData%\IptvPlayer\profiles.json` (password DPAPI-encrypted, CurrentUser scope). Settings: `%AppData%\IptvPlayer\settings.json`.
 - Never commit profiles/settings json, test media, screenshots, `publish/`, or `*.zip` (Loco keeps a ~90 MB `publish.zip` in the folder). `.gitignore` already covers these.
