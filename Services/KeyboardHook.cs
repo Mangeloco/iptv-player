@@ -13,6 +13,10 @@ namespace IptvPlayer.Services
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+
         public static bool IsForegroundProcessOurs()
         {
             var h = GetForegroundWindow();

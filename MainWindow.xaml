@@ -179,7 +179,11 @@
                     </Border>
 
                     <!-- Video + overlay -->
-                    <vlc:VideoView x:Name="VideoViewHost" Grid.Row="1" Background="Black">
+                    <!-- Plain black area around the picture. The video surface is sized to the video's own aspect ratio
+                         (ApplyVideoFit) so VLC never has letterbox bars to paint; some GPU drivers left them as garbage squares. -->
+                    <Grid x:Name="VideoArea" Grid.Row="1" Background="Black" SizeChanged="VideoArea_SizeChanged"
+                          MouseLeftButtonDown="Overlay_MouseLeftButtonDown" MouseWheel="Overlay_MouseWheel">
+                    <vlc:VideoView x:Name="VideoViewHost" Background="Black" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
                         <!-- #01000000: a fully transparent layered window is click-through; alpha=1 keeps it hit-testable -->
                         <Grid x:Name="Overlay" Background="#01000000" Focusable="True"
                               MouseLeftButtonDown="Overlay_MouseLeftButtonDown" MouseMove="Overlay_MouseMove" MouseWheel="Overlay_MouseWheel" KeyDown="Overlay_KeyDown">
@@ -255,6 +259,7 @@
                             </Border>
                         </Grid>
                     </vlc:VideoView>
+                    </Grid>
 
                     <!-- Controls -->
                     <Border x:Name="ControlsBar" Grid.Row="2" Background="{StaticResource Panel}" Padding="10,6" BorderBrush="{StaticResource Border}" BorderThickness="0,1,0,0">

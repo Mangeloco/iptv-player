@@ -84,6 +84,15 @@ off-the-shelf player was expensive, buggy or laggy.
   allow it). A jump also moves `_lastVodTimeMs`/`_vodProgressAnchorMs` so a cut right after resumes at the new spot.
   Keys Space / Left / Right only while a movie/episode plays. WPF Grid has no UIA peer: tests probe `PlayPauseBtn`.
 
+## v2.5.1 (2026-11-30): multi-monitor + overlay + letterbox fixes
+- LibVLCSharp.WPF's overlay ForegroundWindow (holds `Overlay`) is NOT hidden when BrowseRoot collapses: after Disconnect it
+  sat over the login card and ate clicks. `SetVideoOverlayActive(false/true)` hides/shows it (+ click-through fallback).
+  Diagnose with WindowFromPoint on the Connect button centre (test: iptv-soak fix3.ps1 pattern, see git history).
+- Fullscreen pointer polling (GetCursorPos) is desktop-wide: `IsCursorOverWindow` gates ShowFsControls.
+  Not verifiable on this host (locked desktop: SetCursorPos/SendInput refused).
+- `VideoArea` (black Grid) letterboxes `VideoViewHost` to the video's DAR (`ApplyVideoFit`) and sets
+  `MediaPlayer.AspectRatio` to the surface's exact W:H: VLC never paints bars (some drivers left garbage squares there).
+
 ## User data / secrets
 - Saved lines: `%AppData%\IptvPlayer\profiles.json` (password DPAPI-encrypted, CurrentUser scope). Settings: `%AppData%\IptvPlayer\settings.json`.
 - Never commit profiles/settings json, test media, screenshots, `publish/`, or `*.zip` (Loco keeps a ~90 MB `publish.zip` in the folder). `.gitignore` already covers these.

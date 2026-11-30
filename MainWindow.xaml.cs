@@ -236,6 +236,7 @@ namespace IptvPlayer
 
                 LoginRoot.Visibility = Visibility.Collapsed;
                 BrowseRoot.Visibility = Visibility.Visible;
+                SetVideoOverlayActive(true);
                 StatusText.Text = $"{new Uri(client.BaseUrl).Host} · {info}" + (client.Servers.Count > 1 ? $" · {client.Servers.Count - 1} backup server(s)" : "");
 
                 if (_libVlc == null)
@@ -286,6 +287,7 @@ namespace IptvPlayer
             _displayed.Clear();
             CategoryList.ItemsSource = null;
             BrowseRoot.Visibility = Visibility.Collapsed;
+            SetVideoOverlayActive(false);
             LoginRoot.Visibility = Visibility.Visible;
             LoginStatus.Text = "";
             LoadSavedLinesIntoUi();
@@ -1114,6 +1116,7 @@ namespace IptvPlayer
             SeekPanel.Visibility = Visibility.Collapsed;
             FsSeekPanel.Visibility = Visibility.Collapsed;
             IdlePlaceholder.Visibility = Visibility.Visible;
+            SetVideoAspect(0);
             ResetStatsUi();
         }
 
@@ -1223,6 +1226,11 @@ namespace IptvPlayer
                     var fps = v.Data.Video.FrameRateDen > 0 ? (double)v.Data.Video.FrameRateNum / v.Data.Video.FrameRateDen : 0;
                     StatVideo.Text = FourCC(v.Codec) + (fps > 0 ? $" · {fps:0.##} fps" : "");
                     if (w == 0 && v.Data.Video.Width > 0) StatResolution.Text = $"{v.Data.Video.Width}×{v.Data.Video.Height}{QualityTag(v.Data.Video.Height)}";
+                    if (v.Data.Video.Width > 0 && v.Data.Video.Height > 0)
+                    {
+                        double sar = v.Data.Video.SarNum > 0 && v.Data.Video.SarDen > 0 ? (double)v.Data.Video.SarNum / v.Data.Video.SarDen : 1.0;
+                        SetVideoAspect(v.Data.Video.Width * sar / v.Data.Video.Height);
+                    }
                     if (!ReferenceEquals(_diagMedia, _currentMedia) && st.DisplayedPictures > 25)
                     {
                         _diagMedia = _currentMedia;
@@ -1409,7 +1417,59 @@ namespace IptvPlayer
             if (!Native.GetCursorPos(out var p)) return;
             var moved = Math.Abs(p.X - _lastCursor.X) > 2 || Math.Abs(p.Y - _lastCursor.Y) > 2;
             _lastCursor = p;
-            if (moved) ShowFsControls();
+            // the cursor is polled desktop-wide: ignore movement on the other monitors
+            if (moved && IsCursorOverWindow(p)) ShowFsControls();
+        }
+
+        private bool IsCursorOverWindow(Native.POINT p)
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var r)) return true;
+            return p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
+        }
+
+        // ---------- video overlay window ----------
+        // LibVLCSharp.WPF draws the overlay (badges, fullscreen controls) in its own transparent window on top of the
+        // video. It is not hidden when the browse UI collapses, so after Disconnect it sat over the login card and
+        // swallowed every click there. Hide it while logged out; also make it click-through in case it re-appears.
+        private void SetVideoOverlayActive(bool active)
+        {
+            Overlay.IsHitTestVisible = active;
+            Overlay.Background = active ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)) : Brushes.Transparent;
+            IdlePlaceholder.Visibility = active && _nowPlayingItem == null ? Visibility.Visible : Visibility.Collapsed;
+            var w = Window.GetWindow(Overlay);
+            if (w == null || ReferenceEquals(w, this)) return;
+            if (active) { if (!w.IsVisible) w.Show(); }
+            else if (w.IsVisible) w.Hide();
+        }
+
+        // ---------- letterboxing ----------
+        private double _videoAspect;   // display aspect ratio of the current video, 0 = unknown
+
+        private void SetVideoAspect(double aspect)
+        {
+            if (Math.Abs(aspect - _videoAspect) < 0.005) return;
+            _videoAspect = aspect;
+            ApplyVideoFit();
+        }
+
+        private void VideoArea_SizeChanged(object sender, SizeChangedEventArgs e) => ApplyVideoFit();
+
+        private void ApplyVideoFit()
+        {
+            double aw = VideoArea.ActualWidth, ah = VideoArea.ActualHeight;
+            if (_videoAspect <= 0 || aw < 10 || ah < 10)
+            {
+                VideoViewHost.Width = double.NaN; VideoViewHost.Height = double.NaN;
+                if (_mediaPlayer != null) _mediaPlayer.AspectRatio = null;
+                return;
+            }
+            double w = aw, h = aw / _videoAspect;
+            if (h > ah) { h = ah; w = ah * _videoAspect; }
+            w = Math.Floor(w); h = Math.Floor(h);
+            VideoViewHost.Width = w; VideoViewHost.Height = h;
+            // tell VLC the surface's exact shape so it fills it edge to edge (same ratio as the video: no distortion)
+            if (_mediaPlayer != null) _mediaPlayer.AspectRatio = $"{(int)w}:{(int)h}";
         }
 
         private void ShowFsControls()
