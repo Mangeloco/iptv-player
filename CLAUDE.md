@@ -1,4 +1,9 @@
-# IPTV Player — Claude Code project notes
+# Loco's IPTV Player (repo: iptv-player) — Claude Code project notes
+
+Renamed from "IPTV Player" in v2.3.2 (display name only). Unchanged on purpose: exe `IptvPlayer.exe`, assembly/namespace,
+`%AppData%\IptvPlayer` (saved lines/settings/logs), release asset names `IptvPlayer-Setup-X.exe` / `IptvPlayer-X-portable-win-x64.zip`
+(the updater matches them), installer AppId. Fresh installs go to `C:\Program Files\Loco's IPTV Player`; upgrades keep
+their old `C:\Program Files\IPTV Player` folder; the installer deletes the old-name shortcuts / Start menu group.
 
 **Personal project for Loco. NOT tied to either business** (not Loco's Shisha Cafe, not Zezo/YAZ Group).
 A lightweight native Windows IPTV player for Loco's MegaOTT (Xtream Codes) line, built because every

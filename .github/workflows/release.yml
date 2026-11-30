@@ -60,21 +60,21 @@ jobs:
           $setup = Get-ChildItem installer\Output\IptvPlayer-Setup-*.exe | Select-Object -First 1
           $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
-          $exe = "C:\Program Files\IPTV Player\IptvPlayer.exe"
+          $exe = "C:\Program Files\Loco's IPTV Player\IptvPlayer.exe"
           if (-not (Test-Path $exe)) { throw "exe not installed" }
           $app = Start-Process $exe -PassThru; Start-Sleep 6
           if ($app.HasExited) { throw "app exited at startup with $($app.ExitCode)" }
           "app alive after 6s, window='$($app.MainWindowTitle)'"
           $app | Stop-Process -Force
-          Start-Process "C:\Program Files\IPTV Player\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
-          if (Test-Path "C:\Program Files\IPTV Player") { throw "uninstall left files behind" }
+          Start-Process "C:\Program Files\Loco's IPTV Player\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          if (Test-Path "C:\Program Files\Loco's IPTV Player") { throw "uninstall left files behind" }
           "install/launch/uninstall OK"
 
       - name: GitHub Release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: IPTV Player ${{ steps.ver.outputs.version }}
+          name: "Loco's IPTV Player ${{ steps.ver.outputs.version }}"
           generate_release_notes: true
           files: |
             installer/Output/IptvPlayer-Setup-*.exe

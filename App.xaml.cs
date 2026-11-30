@@ -9,7 +9,7 @@ namespace IptvPlayer
             base.OnStartup(e);
             DispatcherUnhandledException += (_, ex) =>
             {
-                MessageBox.Show(ex.Exception.Message, "IPTV Player — unexpected error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(ex.Exception.Message, "Loco's IPTV Player — unexpected error", MessageBoxButton.OK, MessageBoxImage.Warning);
                 ex.Handled = true;
             };
         }

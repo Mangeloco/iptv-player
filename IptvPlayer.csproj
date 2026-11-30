@@ -10,7 +10,7 @@
     <AssemblyName>IptvPlayer</AssemblyName>
     <RootNamespace>IptvPlayer</RootNamespace>
     <Version>2.3.1</Version>
-    <Product>IPTV Player</Product>
+    <Product>Loco's IPTV Player</Product>
     <Company>Mangeloco</Company>
     <Authors>Mangeloco</Authors>
     <Description>Lightweight Windows IPTV player for Xtream Codes lines</Description>

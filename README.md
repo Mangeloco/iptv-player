@@ -1,4 +1,4 @@
-# IPTV Player (MegaOTT / Xtream Codes)
+# Loco's IPTV Player (MegaOTT / Xtream Codes)
 
 A lightweight, fast Windows IPTV player built for a dedicated Xtream Codes line (MegaOTT or any compatible panel).
 
@@ -6,7 +6,7 @@ A lightweight, fast Windows IPTV player built for a dedicated Xtream Codes line 
 
 1. Open the **[Releases](https://github.com/Mangeloco/iptv-player/releases)** page (sign in to GitHub - the repo is private).
 2. Download **`IptvPlayer-Setup-X.Y.Z.exe`** and run it. The installer checks for the .NET 8 Desktop Runtime and downloads it (~56 MB) only if the PC doesn't have it.
-3. Launch **IPTV Player** from the Start menu or desktop.
+3. Launch **Loco's IPTV Player** from the Start menu or desktop.
 
 Prefer no installer? Grab `IptvPlayer-X.Y.Z-portable-win-x64.zip`, unzip anywhere, run `IptvPlayer.exe` (needs the .NET 8 Desktop Runtime: <https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe>). `SHA256SUMS.txt` lists the hashes of both.
 

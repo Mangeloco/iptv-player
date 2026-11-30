@@ -1,10 +1,12 @@
-; Inno Setup 6.3+ script for IPTV Player.
+; Inno Setup 6.3+ script for Loco's IPTV Player.
 ; Build: ISCC.exe /DAppVersion=2.1.0 installer\IptvPlayer.iss   (expects ..\publish\ to exist)
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
-#define AppName "IPTV Player"
+#define AppName "Loco's IPTV Player"
+; name before v2.3.2: its shortcuts and Start menu group are removed on upgrade
+#define OldAppName "IPTV Player"
 #define AppExe "IptvPlayer.exe"
 #define Publisher "Mangeloco"
 #define RepoUrl "https://github.com/Mangeloco/iptv-player"
@@ -21,6 +23,9 @@ AppUpdatesURL={#RepoUrl}/releases
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+; upgrades keep their existing folder (moving it would orphan the old one); the Start menu group follows the new name
+UsePreviousAppDir=yes
+UsePreviousGroup=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -41,6 +46,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+Type: filesandordirs; Name: "{autoprograms}\{#OldAppName}"
+Type: files; Name: "{group}\{#OldAppName}.lnk"
+Type: files; Name: "{group}\Uninstall {#OldAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#OldAppName}.lnk"
 
 [Files]
 Source: "..\publish\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
@@ -125,7 +136,7 @@ begin
         if DownloadPage.AbortedByUser then
           Log('Runtime download aborted by user.')
         else
-          SuppressibleMsgBox('IPTV Player needs the .NET 8 Desktop Runtime (x64).' + #13#10 +
+          SuppressibleMsgBox('Loco''s IPTV Player needs the .NET 8 Desktop Runtime (x64).' + #13#10 +
             GetExceptionMessage + #13#10#13#10 +
             'You can install it manually from ' + RuntimeUrl + ' and run setup again.', mbCriticalError, MB_OK, IDOK);
         Result := False;

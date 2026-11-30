@@ -22,7 +22,7 @@ Get-Process IptvPlayer -ErrorAction SilentlyContinue | Stop-Process -Force
 
 if ($Mode -eq "installed") {
   $p = Start-Process $OldSetup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-  $exe = "C:\Program Files\IPTV Player\IptvPlayer.exe"
+  $exe = @("C:\Program Files\Loco's IPTV Player\IptvPlayer.exe", "C:\Program Files\IPTV Player\IptvPlayer.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
   "old setup exit $($p.ExitCode); installed version: $((Get-Item $exe).VersionInfo.ProductVersion)"
 } else {
   Remove-Item $PortableDir -Recurse -Force -ErrorAction SilentlyContinue

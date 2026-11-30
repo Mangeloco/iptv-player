@@ -17,7 +17,7 @@ $xml = [regex]::Replace($xml, '<Version>[^<]+</Version>', "<Version>$Version</Ve
 [IO.File]::WriteAllText((Resolve-Path $csproj), $xml)   # no BOM
 git add $csproj
 git -c core.safecrlf=false commit -q -m "Release v$Version$(if ($Message) { ": $Message" })"
-git tag -a "v$Version" -m "IPTV Player $Version$(if ($Message) { " - $Message" })"
+git tag -a "v$Version" -m "Loco's IPTV Player $Version$(if ($Message) { " - $Message" })"
 
 $env:GIT_SSH_COMMAND = "ssh -i C:/Users/Administrator/.ssh/id_ed25519_github -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
 Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY -ErrorAction SilentlyContinue
