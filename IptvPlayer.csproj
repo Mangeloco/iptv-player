@@ -9,12 +9,12 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>IptvPlayer</AssemblyName>
     <RootNamespace>IptvPlayer</RootNamespace>
-    <Version>2.4.0</Version>
+    <Version>2.5.0</Version>
     <Product>Loco's IPTV Player</Product>
     <Company>Mangeloco</Company>
     <Authors>Mangeloco</Authors>
     <Description>Lightweight Windows IPTV player for Xtream Codes lines</Description>
-    <Copyright>ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â© 2026 Mangeloco</Copyright>
+    <Copyright>ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â© 2026 Mangeloco</Copyright>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <DebugType>none</DebugType>
   </PropertyGroup>
