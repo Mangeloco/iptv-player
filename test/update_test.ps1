@@ -41,7 +41,7 @@ function Click($w, $id) { (Find $w $id).GetCurrentPattern([System.Windows.Automa
 
 "login screen shows: '$(Txt $win VersionText)'"
 Click $win "LoginCheckUpdatesBtn"
-$t = Get-Date; do { Start-Sleep 1; $u = Txt $win "LoginUpdateText" } while ($u -notmatch 'available|date|fail|No public|reach' -and ((Get-Date) - $t).TotalSeconds -lt 30)
+$t = Get-Date; do { Start-Sleep 1; $u = Txt $win "LoginUpdateText" } while ($u -notmatch 'available|Up to date|failed|No public|reach' -and ((Get-Date) - $t).TotalSeconds -lt 30)
 "check result: '$u'"
 if ($u -notmatch 'available') { throw "no update offered" }
 Click $win "LoginUpdateInstallBtn"
